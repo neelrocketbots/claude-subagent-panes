@@ -1335,6 +1335,40 @@ const caughtUp = async ($: EngineInterface) => {
   return adopted
 }
 
+// How long an end waits, of what is left of its time: the steps after the waits get the rest.
+const END_SPARE_MS = 200
+export const endWait = (remainingMs: number) => Math.min(LIMIT.timeoutMs, Math.max(0, remainingMs - END_SPARE_MS))
+
+// The session is ending: closes every pane and forgets every agent. A pane whose agent failed
+// stays, save one Claude Code draws, whose view ends with the session; every agent's files go, a
+// pane or not.
+const letGo = async ($: EngineInterface) => {
+  // Panes that close from here on do so with the session, not by hand.
+  const unheard = closings?.child?.then(child => child?.close())
+  closings = undefined
+  const panes = [...held.values()]
+  // Panes not yet opened are not opened: the queue finds nothing held, and nothing waits.
+  held.clear()
+  pending.clear()
+  resting.clear()
+  looked.clear()
+  opening.clear()
+  waiting.length = 0
+  // What /panes said was said for this session: a /clear starts another with the same state.
+  const unsaid = wanted === undefined ? undefined : within($, LIMIT.timeoutMs, $.state.set(IS_ON, null)).catch(() => undefined)
+  wanted = undefined
+  await Promise.all([
+    unsaid,
+    // No agent is left to keep.
+    save($),
+    unheard && within($, LIMIT.timeoutMs, unheard),
+    ...panes.map(pane =>
+      // An agent that never reported counts as stopped.
+      removeFiles($, pane, pane.pane && (pane.terminal.drawn || pane.kept || (pane.status ?? 'stopped') !== 'failed') ? pane.terminal.close(pane.pane) : undefined),
+    ),
+  ]).catch(() => undefined)
+}
+
 export const register: Register = (on, options) => {
   offByOption = options.panes === 'off'
   const full = options.detail === 'full'
@@ -1612,45 +1646,25 @@ export const register: Register = (on, options) => {
     return NativePane($.ui.resolve(e), view, { rows: e.props.scroll.bodyRows, columns: e.props.bodyColumns })
   })
 
-  // Awaited, since the mod's $ answers only until this hook returns. Panes close all at
-  // once, so many cannot use up the end's time limit. A pane whose agent failed stays,
-  // save one Claude Code draws, whose view ends with the session; every agent's files go,
-  // a pane or not.
+  // Awaited, since the mod's $ answers only until this hook returns. Every hook of an end shares
+  // one short time (1.5 s by default), so what is open closes at once, all together, and the rest
+  // is waited for in what is left of it.
   on('session.end', async ($, e, next) => {
-    // Panes a reload left and nothing has taken up yet close with the session too.
-    await caughtUp($)
+    const wait = endWait(next.budget.remainingMs)
     try {
       poller?.cancel()
     } catch {
       // Ending must never fail for the poller.
     }
     poller = undefined
-    // No opening starts from here; the one in flight is waited for (bounded), so none is left open untracked.
+    // No opening starts from here. The one in flight closes its own pane when it lands.
     ending = true
-    // Panes that close from here on do so with the session, not by hand.
-    const unheard = closings?.child?.then(child => child?.close())
-    closings = undefined
-    await within($, LIMIT.timeoutMs, Promise.resolve(current).catch(() => undefined))
-    const panes = [...held.values()]
-    // Panes not yet opened are not opened: the queue finds nothing held, and nothing waits.
-    held.clear()
-    pending.clear()
-    resting.clear()
-    looked.clear()
-    opening.clear()
-    waiting.length = 0
-    // What /panes said was said for this session: a /clear starts another with the same state.
-    const unsaid = wanted === undefined ? undefined : within($, LIMIT.timeoutMs, $.state.set(IS_ON, null)).catch(() => undefined)
-    wanted = undefined
+    const isTakenUp = adopted
     await Promise.all([
-      unsaid,
-      // No agent is left to keep.
-      save($),
-      unheard && within($, LIMIT.timeoutMs, unheard),
-      ...panes.map(pane =>
-        // An agent that never reported counts as stopped.
-        removeFiles($, pane, pane.pane && (pane.terminal.drawn || pane.kept || (pane.status ?? 'stopped') !== 'failed') ? pane.terminal.close(pane.pane) : undefined),
-      ),
+      letGo($),
+      within($, wait, Promise.resolve(current).catch(() => undefined)),
+      // Panes a reload left and nothing has taken up yet close with the session too.
+      isTakenUp ? undefined : within($, wait, caughtUp($)).then(() => letGo($)),
     ]).catch(() => undefined)
     // The folder of the session that ended goes if nothing is left in it: rmdir leaves one with why.txt.
     const home = await $.env.get('HOME').catch(() => undefined)

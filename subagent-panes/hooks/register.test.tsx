@@ -1,7 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 
 import { floatBounds } from './layout'
-import { SWEEP, whereText } from './register'
+import { endWait, SWEEP, whereText } from './register'
 import { detect } from './terminals'
 import { agentFiles, closed, closedLine, DIR, HOME, INBOX, inboxOf, ITERM, LOG, report, REX, ROOT, settle, spawn, spawnOnly, splits, TMUX, world } from './world'
 
@@ -3854,6 +3854,50 @@ test('a failed pane open already is not one to close at the end because it was a
   expect(await panes($, 'open 1')).toBe('Its pane is already open.')
   await $.session.end({ reason: 'exit' } as never)
   expect(closed(seen.runs, 'rex block close block:n1')).toBe(0)
+})
+
+test('the session end closes the open panes before it waits for an opening, which closes its own when it lands', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  for (const name of ['one', 'two']) await spawn($, name)
+  await report($, 'a2', 'failed')
+  await clock.advance(0)
+  let release = () => {}
+  seen.splitGate = new Promise<void>(resolve => { release = resolve })
+  await spawn($, 'three')
+  let isOver = false
+  const ended = $.session.end({ reason: 'exit' } as never).then(() => { isOver = true })
+  await settle()
+
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(1)
+  expect(agentFiles(seen.logs)).toEqual([])
+  expect(isOver).toBe(false)
+  await clock.advance(3000)
+  await ended
+  release()
+  await settle()
+  expect(closed(seen.runs, 'rex block close block:n3')).toBe(1)
+  expect(closed(seen.runs, 'rex block close block:n2')).toBe(0)
+})
+
+test('the session end waits within the time the host leaves it, and never over 3000 ms', () => {
+  expect([1500, 900, 100, Infinity].map(endWait)).toEqual([1300, 700, 0, 3000])
+})
+
+test('the session end closes a pane a reload left that is taken up only then', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  reloaded(seen, kept())
+  let release = () => {}
+  seen.stateGate = new Promise<void>(resolve => { release = resolve })
+  const ended = $.session.end({ reason: 'exit' } as never)
+  await settle()
+  release()
+  await ended
+
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(1)
+  expect(agentFiles(seen.logs)).toEqual([])
+  expect(seen.state.value.value.panes).toEqual([])
 })
 
 test('a subagent followed only after /panes on counts from its own start, a teammate from none', async ($, on) => {
