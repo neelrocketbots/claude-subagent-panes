@@ -3937,3 +3937,60 @@ test('a pane that waited for room counts from the spawn', async ($, on) => {
   // one that opened at once is left to count for itself
   expect(seen.since.has(LOG)).toBe(false)
 })
+
+test('a call that comes while the session ends, or after, is not followed; a spawn after it is', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+  let release = () => {}
+  seen.splitGate = new Promise<void>(resolve => { release = resolve })
+  await spawn($, 'two')
+  const ended = $.session.end({ reason: 'clear' } as never)
+  await settle()
+  await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' })
+  await settle()
+  release()
+  seen.splitGate = undefined
+  await ended
+  await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' })
+  await clock.advance(0)
+  await settle()
+
+  expect(splits(seen.runs).length).toBe(2)
+  expect(agentFiles(seen.logs)).toEqual([])
+  await spawn($, 'three')
+  expect(splits(seen.runs).length).toBe(3)
+})
+
+test('a log being set up as the session ends is removed, and gets no pane', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  const release = holdLog(seen)
+  const spawned = spawnOnly($, 'one')
+  await settle()
+  await $.session.end({ reason: 'clear' } as never)
+  release()
+  await spawned
+  await settle()
+
+  expect(agentFiles(seen.logs)).toEqual([])
+  seen.spawned = { agentId: 'a2' }
+  await spawn($, 'two')
+  expect(splits(seen.runs).length).toBe(1)
+})
+
+test('an agent followed only at its first call counts from its spawn', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  seen.aborting = true
+  const from = Math.floor(Date.now() / 1000)
+  await spawn($, 'one')
+  const to = Math.floor(Date.now() / 1000)
+  seen.aborting = false
+  await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' })
+  await clock.advance(0)
+  await settle()
+
+  const since = Number(seen.since.get(LOG))
+  expect(since >= from && since <= to).toBe(true)
+})

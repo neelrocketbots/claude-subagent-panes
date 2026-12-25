@@ -228,6 +228,18 @@ const swept = new Set<string>()
 // The opening in the queue now, and whether the session is ending: nothing opens once it is.
 let current: Promise<unknown> | undefined
 let ending = false
+// Until when the hook of an end runs, at the latest (the host may cut it short), and how many ends
+// there have been: work begun before one is not carried on after it.
+let leavingUntil = 0
+const isLeaving = () => Date.now() < leavingUntil
+const END_LIMIT_MS = 10000
+let ends = 0
+// Something started of itself after an end belongs to the session that ended: nothing is followed
+// until a spawn, or the person, begins the next (begin).
+const isPast = () => ending && !superseded
+const begin = () => {
+  if (!isLeaving()) ending = superseded
+}
 // Work on observed calls (log lines, the timer): one chain per agent keeps its lines in
 // order, and nothing waits for it, so what the mod observes is never held up or failed.
 const chains = new Map<string, Promise<unknown>>()
@@ -702,9 +714,9 @@ const track = ($: EngineInterface, input: Spawned): Promise<Pane | undefined> =>
 // Starts the agent's log at its spawn, so nothing it does is lost whether or not a pane opens
 // for it. Nothing here calls the terminal.
 const setUp = async ($: EngineInterface, input: Spawned): Promise<Pane | undefined> => {
+  if (isLeaving()) return undefined
+  const at = ends
   const sys = sysOf($)
-  // A spawn after a session end is a new session in this module.
-  ending = superseded
   const { home, isOff, terminal: detected } = await surroundings($)
   const notes: string[] = []
   const terminal = isOff || held.has(input.agentId) ? undefined : detected(notes)
@@ -734,10 +746,17 @@ const setUp = async ($: EngineInterface, input: Spawned): Promise<Pane | undefin
   const root = await $.session.cwd().catch(() => '')
   // The files of its last pane (a teammate's) have the same names: they go first.
   await chains.get(input.agentId)
+  if (ends !== at) return undefined
   // Last before the write, with nothing awaited between: the end of a session, or another's sweep,
   // may have removed the folder, or be about to. Only the person may read what the subagents did.
   await sys.run(['/bin/sh', '-c', PREPARE, 'sh', dir])
   await $.fs.write(log, title + '\n' + oneLine(short(input.model)) + '\n' + promptBlock(input.prompt, { root, home }))
+  // The session ended meanwhile, and took no notice of this log.
+  if (ends !== at) {
+    void removeFiles($, { id: input.agentId, log, inbox, images: [] })
+
+    return undefined
+  }
   // Other sessions' folders, once this one holds a log and so is not taken for empty. Nothing waits.
   if (adoptedFirst && !swept.has(dir)) {
     swept.add(dir)
@@ -1104,6 +1123,7 @@ const ENV_OFF = 'SUBAGENT_PANES=off in the environment keeps subagent panes off.
 // what the engine lists, its log filled from its transcript. No terminal is waited for.
 const reopen = async ($: EngineInterface, info: AgentInfo): Promise<string> => {
   if ((await $.env.get('SUBAGENT_PANES')) === 'off') return ENV_OFF
+  begin()
   const title = titleOf(info)
   const answer = 'Opening a pane for ' + title + '.'
   const teammate = info.teammateId !== undefined
@@ -1399,9 +1419,13 @@ export const register: Register = (on, options) => {
   })
 
   on('agent.spawn', async ($, e, next) => {
+    const at = ends
     const started = await next(e)
     // What /panes said before a reload is known once what it left is taken up.
     if ('agentId' in started && started.agentId) await caughtUp($)
+    // One of a session that has ended, or is ending, is let be. Any other begins the next.
+    if (at !== ends || isLeaving()) return started
+    if ('agentId' in started && started.agentId) begin()
     if (!off() && 'agentId' in started && started.agentId) {
       // Marked as looked up, so no later event of its takes it up either.
       looked.add(started.agentId)
@@ -1420,13 +1444,13 @@ export const register: Register = (on, options) => {
     const isReady = agentId ? await caughtUp($) : false
     // An agent whose spawn could not be followed is followed from its first call, with this call's $.
     const late = agentId ? pending.get(agentId) : undefined
-    if (late && agentId) {
+    if (late && agentId && !isPast()) {
       pending.delete(agentId)
-      if (!off()) await follow($, late, false)
+      if (!off()) await follow($, late, false, { since: late.startedAt })
     }
     // An agent with no spawn (a forked skill, such as /code-review's reviewer) is followed from
     // its first call, as the engine lists it, headed by the text its turn started with.
-    if (isReady && !off() && agentId && !late && !looked.has(agentId) && !held.has(agentId)) {
+    if (isReady && !off() && !isPast() && agentId && !late && !looked.has(agentId) && !held.has(agentId)) {
       looked.add(agentId)
       const info = (await $.agent.list().catch(() => [])).find(a => a.id === agentId)
       const prompt = skillText(opening.get(agentId) ?? '')
@@ -1579,7 +1603,7 @@ export const register: Register = (on, options) => {
   on('turn.start', async ($, e, next) => {
     const agentId = e.agentId
     if (agentId) await caughtUp($)
-    if (!off() && agentId && !looked.has(agentId) && !held.has(agentId)) opening.set(agentId, e.text)
+    if (!off() && !isPast() && agentId && !looked.has(agentId) && !held.has(agentId)) opening.set(agentId, e.text)
     const was = agentId ? resting.get(agentId) : undefined
     const woken = was?.spawn ?? (agentId ? pending.get(agentId) : undefined)
     if (agentId && woken) {
@@ -1651,6 +1675,8 @@ export const register: Register = (on, options) => {
   // is waited for in what is left of it.
   on('session.end', async ($, e, next) => {
     const wait = endWait(next.budget.remainingMs)
+    ends++
+    leavingUntil = Date.now() + Math.min(END_LIMIT_MS, next.budget.remainingMs)
     try {
       poller?.cancel()
     } catch {
@@ -1667,6 +1693,7 @@ export const register: Register = (on, options) => {
       isTakenUp ? undefined : within($, wait, caughtUp($)).then(() => letGo($)),
     ]).catch(() => undefined)
     // The folder of the session that ended goes if nothing is left in it: rmdir leaves one with why.txt.
+    leavingUntil = 0
     const home = await $.env.get('HOME').catch(() => undefined)
     if (home) await sysOf($).run(['/bin/rmdir', home + CACHE + '/' + e.sessionId]).catch(() => undefined)
     // Whether the engine starts the kept values over for the next session is its own affair.
