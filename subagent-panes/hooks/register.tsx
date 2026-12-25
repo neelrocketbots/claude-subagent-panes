@@ -823,9 +823,13 @@ const heedClosings = ($: EngineInterface, { closings: source }: Terminal) => {
 
 // Closes the pane 20 s from now, unless the agent failed: a failed pane is left for the person.
 const armClose = ($: EngineInterface, agent: Pane) => {
+  // Forgotten while its ending was written (a teammate woken): what is held under its id now is another pane's.
+  if (held.get(agent.id) !== agent) return
   if (!agent.pane || agent.timer || agent.status === undefined || agent.status === 'failed') return
   try {
-    agent.timer = $.clock.after(CLOSE_AFTER_MS, () => void closeAgent($, agent.id).catch(() => undefined))
+    agent.timer = $.clock.after(CLOSE_AFTER_MS, () => {
+      if (held.get(agent.id) === agent) void closeAgent($, agent.id).catch(() => undefined)
+    })
   } catch {
     // No clock: the pane stays until the session ends.
   }
@@ -935,7 +939,8 @@ const finish = ($: EngineInterface, agentId: string, status: Status, text: strin
     const said = text.trim()
     const same = pane.lastText !== '' && pane.lastText === said
     await append($, agentId, '\n' + (status === 'failed' ? '✗ ' : '✓ ') + status + (same || said === '' ? '' : '\n\n' + clip(text)))
-    pane.told = true
+    // Not where a report came meanwhile: its own line is still to be written.
+    if (pane.status === status) pane.told = true
     void save($)
     // Left open long enough to read, then closed (a pane not yet open starts the 20 s when it opens).
     armClose($, pane)

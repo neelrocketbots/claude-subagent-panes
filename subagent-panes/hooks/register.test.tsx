@@ -3168,3 +3168,60 @@ test('after a reload where the engine lists no agents for a failure, the pane st
   expect(seen.logs.has(LOG)).toBe(true)
   expect(seen.state.value.value.panes.length).toBe(1)
 })
+
+// The fresh pane of a teammate woken while its idle ending is still being written: it works on.
+const keepsFreshPane = async (seen: ReturnType<typeof world>, clock: any, opened: string[], fresh: string) => {
+  await settle()
+  expect(splits(seen.runs)).toEqual(opened)
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(1)
+  const closes = () => seen.runs.filter(argv => argv.slice(0, 3).join(' ') === 'rex block close').length
+  expect(closes()).toBe(1)
+  await clock.advance(25000)
+  await settle()
+
+  expect(closes()).toBe(1)
+  expect(seen.logs.get(LOG)).toBe(fresh)
+}
+
+test('a teammate woken straight after its turn ended keeps its fresh pane', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await teammate($)
+  await turnEnd($, 'a1')
+  await wake($, 'a1', 'go on')
+
+  // below: the test's Rex does not give the closed pane's room back
+  await keepsFreshPane(seen, clock, ['block:me --split=right', 'block:me --split=below'], 'probe\nhaiku-5-5\n\n┃ go on\n')
+})
+
+test('a teammate listed idle after a reload, whose waking is the first event, keeps its fresh pane', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  reloaded(seen, kept({ pane: 'block:n1', spawn: { ...kept().spawn, teammate: true } }))
+  seen.agents = [{ id: 'a1', status: 'idle', description: 'one' }]
+  await wake($, 'a1', 'go on')
+
+  await keepsFreshPane(seen, clock, ['block:me --split=right'], 'one\nhaiku\n\n┃ go on\n')
+})
+
+test('an idle ending written after the report came does not count as the report told', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  await teammate($)
+  const told: unknown[] = []
+  const set = Object.getOwnPropertyDescriptor(seen, 'state') as PropertyDescriptor
+  let state = set.value
+  Object.defineProperty(seen, 'state', {
+    get: () => state,
+    set: next => {
+      state = next
+      for (const one of next.value?.value.panes ?? []) if (one.status === 'completed' && one.told) told.push((seen.logs.get(LOG) ?? '').includes('✓ completed'))
+    },
+  })
+  await turnEnd($, 'a1')
+  await report($, 'a1', 'completed')
+  await settle()
+
+  expect(told.length).toBeGreaterThan(0)
+  expect(told.every(Boolean)).toBe(true)
+})
