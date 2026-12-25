@@ -241,6 +241,9 @@ const clip = (text: string) => {
 
 // The layout option. Changing it reloads the mod.
 let layout: PanesLayout = 'split'
+// A teammate in a terminal pane of its own runs no loop here: its id is its address.
+export const hasOwnPane = (a: { agentId?: string; teammateId?: string }) => a.teammateId !== undefined && a.agentId === a.teammateId
+
 // Module state: a reload forgets the panes that are open, which then stay until closed by hand.
 const held = new Map<string, Pane>()
 // Panes open one at a time, in spawn order, detached: no spawn waits for a terminal.
@@ -843,6 +846,12 @@ export const register: Register = (on, options) => {
   on('agent.spawn', async ($, e, next) => {
     const started = await next(e)
     if (!off && 'agentId' in started && started.agentId) {
+      // Marked as looked up, so no later event of its takes it up either.
+      if (hasOwnPane(started)) {
+        looked.add(started.agentId)
+
+        return started
+      }
       // The moment of the spawn is taken now, before any wait: a report that comes while this
       // agent's log is being set up must not make that agent's pane a slot for it.
       const input = { agentId: started.agentId, title: e.description || 'subagent', model: started.model, prompt: e.prompt, name: addressee(e.name) || addressee(e.subagentType), spawnedAt: ++clockSeq, teammate: e.isTeammate === true }

@@ -81,6 +81,8 @@ export const world = (
     wheres: [] as string[],
     // what git status answers: its output, or 'fail' for a folder that is no repository
     git: '' as string,
+    // what each spawn's answer carries beside its model and id
+    spawned: {} as Record<string, unknown>,
     // the session's agents as $.agent.list() answers them
     agents: [] as Array<Record<string, unknown>>,
     // every child held open so far, in the order they were started
@@ -288,7 +290,7 @@ export const world = (
     return ok(JSON.stringify(out))
   })
   let agents = 0
-  on('agent.spawn', () => ({ model: 'claude-haiku-5-5', agentId: 'a' + ++agents }))
+  on('agent.spawn', () => ({ model: 'claude-haiku-5-5', agentId: 'a' + ++agents, ...seen.spawned }))
   on('tool.call', async (_: unknown, e: any) => (await seen.answer?.(e)) ?? { result: {} })
   on('agent.report', (_: unknown, e: any) => ({ text: e.text }))
   on('turn.start', (_: unknown, e: any) => ({ turnId: e.turnId }))

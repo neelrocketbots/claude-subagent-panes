@@ -1743,6 +1743,34 @@ test('an agent that reports before any call is not taken up later, and leaves no
   expect(seen.logs.has(LOG)).toBe(false)
 })
 
+// From the documented record, not reproduced: a teammate with a terminal pane of its own "runs no
+// loop here: its id is its address", so its spawn's answer has the same string for both ids.
+test('a teammate in a terminal pane of its own gets no other', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  seen.spawned = { agentId: 'rev@team', teammateId: 'rev@team' }
+  seen.agents = [{ id: 'rev@team', teammateId: 'rev@team', description: 'probe' }]
+
+  await teammate($)
+  await wake($, 'rev@team', 'more')
+  await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'rev@team' })
+  await clock.advance(0)
+  await settle()
+
+  expect(seen.runs).toEqual([])
+  expect(seen.logs.size).toBe(0)
+})
+
+test('a teammate that runs here still gets its pane', async ($, on) => {
+  const seen = world(on, REX)
+  seen.spawned = { agentId: 'a1', teammateId: 'rev@team' }
+
+  await teammate($)
+
+  expect(splits(seen.runs)).toEqual(['block:me --split=right'])
+  expect(seen.logs.get(LOG)).toBe('probe\nhaiku-5-5\n')
+})
+
 // A turn of the agent's loop ends (a teammate's then goes idle), or one starts (a message woke it).
 const turnEnd = ($: any, agentId: string) =>
   $.turn.complete({ answer: 'done', durationMs: 1, isAborted: false, turnId: 't', agentId, reason: 'answer' } as never)

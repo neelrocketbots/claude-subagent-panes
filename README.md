@@ -86,6 +86,8 @@ Typing needs `perl`; without it the pane only follows the log.
 
 A forked skill's subagent (such as the reviewer `/code-review` starts) gets its pane at its first tool call, headed by the skill's name and prompt.
 
+A teammate that already has a terminal pane of its own gets no second one.
+
 ## Options
 
 | Option | Values |
