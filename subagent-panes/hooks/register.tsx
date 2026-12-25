@@ -1,7 +1,9 @@
+import { atom, memberOf, read, update } from 'claude-code'
 import type { AgentInfo, AgentStatus, EngineInterface, Register } from 'claude-code'
 
-import type { Spawned, Status, StoredPane, Typed } from '../types'
+import type { LogView, Spawned, Status, StoredPane, Typed } from '../types'
 import { listText, parse, pick, USAGE, type Row } from './command'
+import { applyLog, closedByPerson, EMPTY, isNativeId, nativeId, NativePane, strip } from './native'
 import { fromStored, toStored, unwrap, wrap } from './stored'
 import { lines as readLines, type Lines } from './stream'
 import { detect, type PanesLayout, type Sys, type Terminal } from './terminals'
@@ -156,17 +158,6 @@ const length = (text: string) => Array.from(text).length
 
 const cap = (text: string) => (length(text) > MAX_LINE ? head(text, MAX_LINE - 1) + '…' : text)
 
-// What a terminal must never be sent: escape sequences (CSI, OSC and the other string
-// forms up to BEL or ST, and the two-character ones) and every control character but the
-// newline. Tabs become spaces.
-export const strip = (text: string) =>
-  text
-    .replace(/\t/g, '    ')
-    .replace(/\x1b[\]P_^X][^\x07\x1b\n]*(?:\x07|\x1b\\)?/g, '')
-    .replace(/\x1b\[[0-?]*[ -/]*[@-~]?/g, '')
-    .replace(/\x1b[ -/]*[0-~]?/g, '')
-    .replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '')
-
 // The task a subagent was given, at the top of its log: a few lines, each behind a bar.
 const promptBlock = (prompt: string, dirs: { root: string; home: string }) => {
   const rows = shorten(strip(String(prompt ?? '')), dirs).split('\n').map(row => row.trimEnd())
@@ -304,9 +295,66 @@ const save = ($: EngineInterface): Promise<boolean> => {
   return mine
 }
 
+// What each pane Claude Code draws shows, by the pane's id.
+const LOGS = { plugin: 'subagent-panes', key: 'logs' } as const
+// Change the tag when LogView's fields change.
+const logs = atom(LOGS, null as LogView | null, { shape: 'log-1' })
+// Those of them open now: a line written to the log of one is added to its view.
+const drawn = new Set<string>()
+// The work on one view runs in order, apart from the agent's chain, which waits for it.
+const onView = (pane: string, fn: () => Promise<unknown>) => enqueue('view:' + pane, fn)
+
 const write = async ($: EngineInterface, pane: Pane, raw: string) => {
-  await sysOf($).run(['/bin/sh', '-c', 'cat >> "$1"', 'sh', pane.log], raw).catch(() => undefined)
+  const toFile = () => sysOf($).run(['/bin/sh', '-c', 'cat >> "$1"', 'sh', pane.log], raw).catch(() => undefined)
+  if (!pane.terminal.drawn) {
+    await toFile()
+
+    return
+  }
+  // The file and the view as one step: a pane opening meanwhile reads the line or is given it, not both.
+  const id = nativeId(pane.id)
+  await onView(id, async () => {
+    await toFile()
+    if (drawn.has(id)) await within($, LIMIT.timeoutMs, update($, memberOf(logs, { requestId: id }), view => view && applyLog(view, raw)))
+  })
 }
+
+// The pane closed: its view is emptied.
+const forget = ($: EngineInterface, id: string) =>
+  onView(id, async () => {
+    drawn.delete(id)
+    await within($, LIMIT.timeoutMs, update($, memberOf(logs, { requestId: id }), () => null))
+  })
+
+// The panes Claude Code draws itself, where the session is in no terminal the mod knows. There is
+// no window to measure, so it is never full.
+const native = ($: EngineInterface): Terminal => ({
+  drawn: true,
+  place: async req => ({ place: { anchor: '', tab: true }, ...(req.slots[0] ? { reuse: req.slots[0] } : {}) }),
+  split: async (_place, _label, _argv, agent) => {
+    const id = nativeId(agent.id)
+    await onView(id, async () => {
+      // What was written before there was a pane.
+      const raw = (await within($, LIMIT.timeoutMs, $.fs.read(agent.log).catch(() => ''))) ?? ''
+      await within($, LIMIT.timeoutMs, update($, memberOf(logs, { requestId: id }), () => applyLog(EMPTY, raw)))
+      drawn.add(id)
+    })
+    try {
+      // Without focus. Placed or not: Claude Code keeps it until there is room or the person asks for it.
+      await within($, LIMIT.timeoutMs, $.ui.open({ id, title: agent.title }))
+    } catch {
+      await forget($, id)
+
+      return undefined
+    }
+
+    return id
+  },
+  close: async id => {
+    await within($, LIMIT.timeoutMs, $.ui.close({ id })).catch(() => undefined)
+    await forget($, id)
+  },
+})
 
 const append = async ($: EngineInterface, agentId: string, text: string, tail = '') => {
   const pane = held.get(agentId)
@@ -546,7 +594,7 @@ const FOLLOW = ': >> "$1"; exec tail -n +"$2" -F "$1"'
 
 // Starts the child that hands on what is typed in the pane, when it has none. Nothing waits for it.
 const listen = ($: EngineInterface, pane: Pane) => {
-  if (pane.inboxLines) return
+  if (pane.inboxLines || pane.terminal.drawn) return
   // Held before the child has started, so a pane closed meanwhile closes it too.
   const mine: Lines = { close: async () => (await child)?.close() }
   pane.inboxLines = mine
@@ -582,7 +630,8 @@ const poll = async ($: EngineInterface) => {
 }
 
 // What the session's environment says: whether the mod is off there, and the terminal it is in,
-// which tells what goes wrong in its calls to the notes it is given.
+// which tells what goes wrong in its calls to the notes it is given. In none, Claude Code draws the
+// panes, where something draws the session at all (nothing does for -p).
 const surroundings = async ($: EngineInterface) => {
   const home = await $.env.get('HOME')
   const isOff = !home || (await $.env.get('SUBAGENT_PANES')) === 'off'
@@ -603,7 +652,14 @@ const surroundings = async ($: EngineInterface) => {
     viewerEnv,
   }
 
-  return { home: home ?? '', isOff, terminal: (notes: string[]) => detect(env, { ...sysOf($), note: line => void notes.push(line) }, layout) }
+  const surfaces = await $.session.surfaces().catch(() => [])
+
+  return {
+    home: home ?? '',
+    isOff,
+    terminal: (notes: string[]) =>
+      detect(env, { ...sysOf($), note: line => void notes.push(line) }, layout) ?? (surfaces.length ? native($) : undefined),
+  }
 }
 
 const startPoller = ($: EngineInterface) => {
@@ -824,7 +880,7 @@ const paneGone = ($: EngineInterface, paneId: string) => {
   agent.timer?.cancel()
   // Emptied for the work still to come too: a report being written must not set a timer for it.
   agent.pane = undefined
-  if (agent.status === undefined) void hearLast($, agent).catch(() => undefined)
+  if (agent.status === undefined && !agent.terminal.drawn) void hearLast($, agent).catch(() => undefined)
   giveUp($, agent)
   kick($)
 }
@@ -914,7 +970,8 @@ const openOnce = async (
   const since = agent.status !== undefined ? '?' : agent.since
   if (since !== undefined) await mark($, agent, STATUS, 'since ' + since)
   if (!live()) return {}
-  const pane = await agent.terminal.split(plan.place, 'agent:' + head(title, 40), ['/bin/sh', '-c', PANE_COMMAND, 'sh', script, agent.log, agent.inbox, agent.name])
+  const argv = ['/bin/sh', '-c', PANE_COMMAND, 'sh', script, agent.log, agent.inbox, agent.name]
+  const pane = await agent.terminal.split(plan.place, 'agent:' + head(title, 40), argv, { id: agent.id, title, log: agent.log })
   if (!pane) {
     agent.notes.push('the split opened no pane')
     // No answer from an agent pane: it may be gone; plan once more without it. The session's own pane is never an anchor to retry.
@@ -1015,6 +1072,7 @@ const reopen = async ($: EngineInterface, info: AgentInfo): Promise<string> => {
       agent.gaveUp = undefined
       queue($, Promise.resolve(agent))
     } else kick($)
+    await openedNow($, agent)
     void save($)
 
     return answer
@@ -1027,6 +1085,7 @@ const reopen = async ($: EngineInterface, info: AgentInfo): Promise<string> => {
     const found = await under.catch(() => undefined)
     if (!found) return none
     found.asked = true
+    await openedNow($, found)
     void save($)
 
     return answer
@@ -1060,12 +1119,19 @@ const reopen = async ($: EngineInterface, info: AgentInfo): Promise<string> => {
       followed.told = true
       void save($)
     })
-
-    return answer
   } finally {
     reopening.delete(info.id)
     tracked(pane)
   }
+  await openedNow($, pane)
+
+  return answer
+}
+
+// Claude Code draws a pane of its own at any width only when it is opened while the command that
+// asks for it runs: that one opening is waited for.
+const openedNow = async ($: EngineInterface, agent: Pane) => {
+  if (agent.terminal.drawn) await within($, OPEN_LIMIT_MS, placing)
 }
 
 // Runs /panes and answers with what it says.
@@ -1100,7 +1166,13 @@ const command = async ($: EngineInterface, args: string): Promise<string> => {
   const row = pick(rows, asked.which)
   if (row === 'none') return 'No subagent matches "' + asked.which + '".'
   if (row === 'several') return '"' + asked.which + '" matches several subagents: use the number.'
-  if (row.pane === 'open') return 'Its pane is already open.'
+  if (row.pane === 'open') {
+    const agent = held.get(row.id)
+    // One Claude Code draws may be waiting undrawn on a narrow terminal: opened again, as asked for, it is drawn.
+    if (agent?.pane && agent.terminal.drawn) await within($, LIMIT.timeoutMs, $.ui.open({ id: agent.pane, title: agent.title })).catch(() => undefined)
+
+    return 'Its pane is already open.'
+  }
   if (row.pane === 'own') return 'It has a terminal pane of its own.'
 
   return reopen($, inOrder[row.n - 1] as AgentInfo)
@@ -1149,7 +1221,8 @@ const adopt = async ($: EngineInterface) => {
     // Its next call must not take it up a second time.
     looked.add(one.id)
     const notes: string[] = []
-    const terminal = detected(notes)
+    // A pane Claude Code draws is its own still, whatever is attached to the session now.
+    const terminal = one.pane && isNativeId(one.pane) ? native($) : detected(notes)
     const info = agents?.find(agent => agent.id === one.id)
     const gone = one.status === undefined && agents !== undefined && !info
     // Turned off by the option, its panes close; /panes off leaves those that are open.
@@ -1171,6 +1244,8 @@ const adopt = async ($: EngineInterface) => {
       void removeFiles($, agent)
       continue
     }
+    // Its view outlived the reload as it was: lines are added to it from here on.
+    if (agent.pane && terminal.drawn) drawn.add(agent.pane)
     held.set(agent.id, agent)
     // The report's text went with the copy that heard it; what the agent said last is read again.
     const untold = agent.status !== undefined && !agent.told
@@ -1455,9 +1530,32 @@ export const register: Register = (on, options) => {
     }
   })
 
+  // The person closed a pane Claude Code draws. The mod's own closes are not theirs.
+  on('ui.close', async ($, e, next) => {
+    const closed = await next(e)
+    if (closedByPerson(e)) {
+      await caughtUp($)
+      if (drawn.has(e.id)) {
+        paneGone($, e.id)
+        await forget($, e.id)
+      }
+    }
+
+    return closed
+  })
+
+  on('ui.render', { component: 'Pane' }, async ($, e, next) => {
+    if (!isNativeId(e.requestId)) return next(e)
+    const view = await read($, memberOf(logs, e))
+    if (!view) return next(e)
+
+    return NativePane($.ui.resolve(e), view, { rows: e.props.scroll.bodyRows, columns: e.props.bodyColumns })
+  })
+
   // Awaited, since the mod's $ answers only until this hook returns. Panes close all at
   // once, so many cannot use up the end's time limit. A pane whose agent failed stays,
-  // and every agent's files go, a pane or not.
+  // save one Claude Code draws, whose view ends with the session; every agent's files go,
+  // a pane or not.
   on('session.end', async ($, e, next) => {
     // Panes a reload left and nothing has taken up yet close with the session too.
     await caughtUp($)
@@ -1491,7 +1589,7 @@ export const register: Register = (on, options) => {
       unheard && within($, LIMIT.timeoutMs, unheard),
       ...panes.map(pane =>
         // An agent that never reported counts as stopped.
-        removeFiles($, pane, pane.pane && (pane.kept || (pane.status ?? 'stopped') !== 'failed') ? pane.terminal.close(pane.pane) : undefined),
+        removeFiles($, pane, pane.pane && (pane.terminal.drawn || pane.kept || (pane.status ?? 'stopped') !== 'failed') ? pane.terminal.close(pane.pane) : undefined),
       ),
     ]).catch(() => undefined)
     // Whether the engine starts the kept values over for the next session is its own affair.

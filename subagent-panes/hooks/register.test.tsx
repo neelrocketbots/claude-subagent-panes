@@ -72,14 +72,17 @@ test('iTerm2 runs one osascript per pane', async ($, on) => {
   expect(runs.filter(argv => argv[0] === '/usr/bin/osascript').length).toBe(2)
 })
 
-test('outside a terminal, nothing is run', async ($, on) => {
+test('outside a terminal, no terminal program is run', async ($, on) => {
+  const clock = mock.clock(on)
   const { runs, logs } = world(on, HOME)
 
   await spawn($, 'one')
   await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' })
   await report($, 'a1', 'completed')
+  await clock.advance(20000)
+  await settle()
 
-  expect(runs.length).toBe(0)
+  expect(runs.filter(argv => argv[0] === 'rex' || argv[0] === 'tmux' || argv[0] === '/usr/bin/osascript')).toEqual([])
   expect(agentFiles(logs).length).toBe(0)
 })
 
@@ -3148,7 +3151,7 @@ test('SUBAGENT_PANES=off after a reload closes the panes', async ($, on) => {
 
 test('after a reload with no terminal, the files go and nothing is asked of one', async ($, on) => {
   mock.clock(on)
-  const seen = world(on, HOME)
+  const seen = world(on, HOME, undefined, { surfaces: [] })
   reloaded(seen, kept())
   await start($)
 
@@ -3369,7 +3372,7 @@ test('after a reload /panes off keeps the open panes', async ($, on) => {
 })
 
 test('/panes open without a terminal says so', async ($, on) => {
-  const seen = world(on, HOME)
+  const seen = world(on, HOME, undefined, { surfaces: [] })
   listed(seen, {})
 
   expect(await panes($, 'open 1')).toBe('There is no terminal to open a pane in.')

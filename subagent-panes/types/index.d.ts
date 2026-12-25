@@ -63,10 +63,16 @@ export type StoredPane = {
 // is above those before it.
 export type Kept = { copy: number; panes: StoredPane[] }
 
+// What a pane Claude Code draws itself shows of an agent's log. A row with an id is replaced by the
+// next line that has it.
+export type LogRow = { text: string; id?: string }
+export type LogView = { rows: LogRow[]; tokens: number; where: string }
+
 declare module 'claude-code' {
   interface PluginState {
     // isOn: what /panes on or off said over the panes option, absent until the command sets it and
-    // null once the session it was said in has ended.
-    'subagent-panes': { panes: Shaped<Kept>; isOn: boolean | null }
+    // null once the session it was said in has ended. logs: one for each pane Claude Code draws, by
+    // the pane's id, null once it has closed.
+    'subagent-panes': { panes: Shaped<Kept>; isOn: boolean | null; logs: StateFamily<Shaped<LogView | null>> }
   }
 }

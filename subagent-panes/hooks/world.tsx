@@ -34,7 +34,7 @@ export const startChild = (argv: string[]) => {
   }
 }
 
-type Mode = { noOpen?: boolean; undrawn?: boolean; hangOn?: string; noRoot?: boolean; cwd?: string; broken?: boolean; gone?: boolean; throws?: boolean | 'append'; hang?: boolean; sent?: unknown; tmuxPanes?: string; noCommands?: boolean }
+type Mode = { noOpen?: boolean; undrawn?: boolean; hangOn?: string; noRoot?: boolean; cwd?: string; broken?: boolean; gone?: boolean; throws?: boolean | 'append'; hang?: boolean; sent?: unknown; tmuxPanes?: string; noCommands?: boolean; surfaces?: string[]; refused?: boolean; narrow?: boolean }
 
 // A world beneath the mod: the environment, a Rex that keeps the window's layout, a tmux and
 // an iTerm2 that answer what the mod runs, the log files, the inboxes people typed into, and
@@ -95,6 +95,12 @@ export const world = (
     // what $.state holds under the mod's key, as a reload finds it, and what its reads and writes do
     state: { value: undefined as any, version: 0 },
     stateMode: 'ok' as 'ok' | 'throw' | 'hang',
+    // what $.state holds for each pane Claude Code draws, the panes it was asked to open, and those closed
+    views: new Map<string, { value: any; version: number }>(),
+    opened: [] as Array<Record<string, unknown>>,
+    shut: [] as string[],
+    // while set, an append to a log lands only once it settles
+    appendGate: undefined as undefined | Promise<void>,
     // while set, a read of it answers only once it settles
     stateGate: undefined as undefined | Promise<void>,
     // while set, a write to it lands only once it settles; and what comes between a read and its answer
@@ -189,6 +195,7 @@ export const world = (
     if (seen.stateGate) await seen.stateGate
 
     if (e.key === 'isOn') return { value: { value: seen.isOn, version: 0 } }
+    if (e.key === 'logs') return { value: { ...(seen.views.get(e.id) ?? { value: undefined, version: 0 }) } }
     const value = { ...seen.state }
     seen.afterRead?.()
 
@@ -201,6 +208,13 @@ export const world = (
       seen.isOn = e.value
 
       return { value: { isSet: true, version: 1 } }
+    }
+    if (e.key === 'logs') {
+      const at = seen.views.get(e.id)?.version ?? 0
+      if (e.ifVersion !== undefined && e.ifVersion !== at) return { value: { isSet: false, version: at } }
+      seen.views.set(e.id, { value: JSON.parse(JSON.stringify(e.value)), version: at + 1 })
+
+      return { value: { isSet: true, version: at + 1 } }
     }
     if (seen.setGate) await seen.setGate
     if (e.ifVersion !== undefined && e.ifVersion !== seen.state.version) return { value: { isSet: false, version: seen.state.version } }
@@ -217,9 +231,22 @@ export const world = (
     return gate && gate.path === e.path ? gate.wait.then(() => ({ value: undefined })) : { value: undefined }
   })
   on('fs.read', (_: unknown, e: any) => {
-    if (!seen.inboxes.has(e.path)) throw new Error('ENOENT')
+    const text = seen.inboxes.get(e.path) ?? seen.logs.get(e.path)
+    if (text === undefined) throw new Error('ENOENT')
 
-    return { value: seen.inboxes.get(e.path) }
+    return { value: text }
+  })
+  on('session.surfaces', () => ({ value: mode.surfaces ?? ['terminal'] }))
+  on('ui.open', (_: unknown, e: any) => {
+    if (mode.refused) throw new Error('that pane is held')
+    seen.opened.push({ id: e.id, title: e.title, focus: e.focus })
+
+    return { value: mode.narrow ? { isPlaced: false, reason: 'under 144 columns' } : { isPlaced: true } }
+  })
+  on('ui.close', (_: unknown, e: any) => {
+    seen.shut.push(e.id)
+
+    return { value: undefined }
   })
   on('session.send', (_: unknown, e: any) => {
     seen.sent.push({ to: e.to, text: e.text })
@@ -290,6 +317,11 @@ export const world = (
         seen.where.set(path, text.slice(7, -1))
         seen.wheres.push(text.slice(7, -1))
       } else if (text.startsWith('\x02since ')) seen.since.set(path, text.slice(7, -1))
+      else if (seen.appendGate) return seen.appendGate.then(() => {
+        seen.logs.set(path, (seen.logs.get(path) ?? '') + text)
+
+        return { value: { exitCode: 0, stdout: '', stderr: '' } }
+      })
       else seen.logs.set(path, (seen.logs.get(path) ?? '') + text)
     }
     const ok = (stdout = '') => ({ value: { exitCode: 0, stdout, stderr: '' } })

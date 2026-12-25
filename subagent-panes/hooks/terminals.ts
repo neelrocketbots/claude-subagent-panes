@@ -12,16 +12,21 @@ export type Sys = {
 // its window, or each in a tab of its own. The other terminals always split.
 export type PanesLayout = 'split' | 'float' | 'tab'
 
+// The agent a pane is opened for, for a terminal that draws the log itself.
+export type Followed = { id: string; title: string; log: string }
+
 // A terminal answers where the next pane goes (the slot of a finished pane, the share of
 // the session's pane for the first, else half the largest open pane), opens it, and
 // closes it. Every method swallows its failures: no place, no pane, or nothing.
 export type Terminal = {
   place: (req: PanesOpen) => Promise<PanesPlan | PanesFull | undefined>
-  split: (place: PanesPlace, label: string, argv: string[]) => Promise<string | undefined>
+  split: (place: PanesPlace, label: string, argv: string[], agent: Followed) => Promise<string | undefined>
   close: (pane: string) => Promise<void>
   // How the terminal tells of panes that close, where it does: a command that prints a line for
   // each event for as long as it runs, and the pane a line says has closed, if it says so.
   closings?: { argv: string[]; closed: (line: string) => string | undefined }
+  // Set where Claude Code draws the panes itself: no viewer runs in them, so none takes typed lines.
+  drawn?: true
 }
 
 type Pane = { id: string; width: number; height: number }
