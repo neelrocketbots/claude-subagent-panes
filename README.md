@@ -96,7 +96,7 @@ A teammate that already has a terminal pane of its own gets no second one.
 | `detail` | `summary` (default), `full` |
 | `layout` | `split` (default), `float`, `tab`: see [Layout](#layout) |
 
-`SUBAGENT_PANES=off` in the environment also turns the mod off. Changing an option reloads the mod; panes already open are left for you to close.
+`SUBAGENT_PANES=off` in the environment also turns the mod off. Changing an option reloads the mod. Panes already open stay with it over a reload: the subagent goes on being logged there, what you type still reaches it, and the pane closes as it would have. They close at once when the change turned the mod off.
 
 ## Troubleshooting
 

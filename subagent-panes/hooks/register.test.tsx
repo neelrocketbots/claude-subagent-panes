@@ -2678,3 +2678,339 @@ test('the floating layer is 40% of the window, wider where 45 columns need it, a
   expect(floatBounds(200, 12)).toEqual([0.58, 0.05, 0.4, 0.9])
   expect(floatBounds(200, 11)).toBe('full')
 })
+
+// A reload runs the module afresh, and one test runs one module: what the copy before it kept is
+// seeded in $.state, with the agent's log and the engine's list of agents, and the start raised.
+const kept = (over: Record<string, unknown> = {}) => ({
+  id: 'a1', title: 'one', pane: 'block:n1', spawnedAt: 1, log: LOG, inbox: INBOX, handled: 0, root: '/work/proj', home: '/home/u',
+  lastText: '', groups: 0, tokens: 0, out: 0, name: '', queued: [], typed: 0, images: [],
+  spawn: { agentId: 'a1', title: 'one', model: 'haiku', prompt: '', name: '', spawnedAt: 1 },
+  ...over,
+})
+const reloaded = (seen: ReturnType<typeof world>, ...stored: any[]) => {
+  seen.state = { value: { shape: 'panes-1', value: stored }, version: 7 }
+  for (const one of stored) seen.logs.set(one.log, one.title + '\n')
+  seen.agents = stored.map(one => ({ id: one.id, status: 'running', description: one.title }))
+}
+const start = async ($: any) => {
+  await $.session.start({ cwd: '/work/proj', surface: 'terminal', isInteractive: true } as never)
+  await settle()
+}
+const FULL = { options: { detail: 'full' } }
+
+test('after a reload a running subagent keeps its pane: its next call is logged there', FULL, async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  reloaded(seen, kept())
+  await start($)
+  await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' })
+  await clock.advance(0)
+  await settle()
+
+  expect(seen.logs.get(LOG)).toBe('one\n\n⏺ Bash(ls)\n')
+  expect(splits(seen.runs)).toEqual([])
+  expect(seen.children.filter(child => child.argv[1] === 'events').length).toBe(1)
+  await report($, 'a1', 'completed')
+  await clock.advance(20000)
+  await settle()
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(1)
+  expect(agentFiles(seen.logs)).toEqual([])
+  expect(seen.state.value.value).toEqual([])
+})
+
+test('a call that comes before the start waits for the panes to be taken up, and starts no second log', FULL, async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  reloaded(seen, kept())
+  let release = () => {}
+  seen.stateGate = new Promise<void>(resolve => { release = resolve })
+  const call = $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' })
+  const started = start($)
+  await settle()
+  release()
+  await Promise.all([call, started])
+  await clock.advance(0)
+  await settle()
+
+  expect(seen.logs.get(LOG)).toBe('one\n\n⏺ Bash(ls)\n')
+  expect(splits(seen.runs)).toEqual([])
+})
+
+test('after a reload a call waits no longer than 3 s for a state that never answers', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  reloaded(seen, kept())
+  seen.stateMode = 'hang'
+  const call = $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' })
+  await settle()
+  await clock.advance(3000)
+
+  expect(await call).toEqual({ result: {} })
+})
+
+test('after a reload what the subagent said before it is not said again', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  reloaded(seen, kept({ after: 'u1', lastText: 'Before.' }))
+  seen.messages.push({ uuid: 'u1', role: 'assistant', text: 'Before.' }, { uuid: 'u2', role: 'assistant', text: 'After.' })
+  await start($)
+  await step($, 'a1')
+  await clock.advance(0)
+  await settle()
+
+  expect(seen.logs.get(LOG)).toBe('one\n\n⏺ After.\n')
+  expect(seen.state.value.value[0].after).toBe('u2')
+})
+
+test('after a reload a typed line already sent is not sent again', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  reloaded(seen, kept({ handled: 1 }))
+  seen.inboxes.set(INBOX, 'sent before\ntyped since\n')
+  await start($)
+
+  expect(seen.children.filter(child => inboxOf(child.argv)).map(child => child.argv.at(-1))).toEqual(['2'])
+  expect(seen.sent.map(s => s.text)).toEqual(['typed since'])
+})
+
+test('after a reload a message still queued is marked read when the subagent takes it', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  reloaded(seen, kept({ handled: 1, typed: 1, queued: [{ id: 'm1', text: 'stop', shown: true }] }))
+  await start($)
+  await handed($, 'a1', 'stop')
+  await clock.advance(0)
+  await settle()
+
+  expect(seen.logs.get(LOG)).toBe('one\n\x01m1   (read)\n')
+})
+
+test('after a reload a finished pane closes in 20 s', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  reloaded(seen, kept({ status: 'completed', doneAt: 2 }))
+  seen.agents = []
+  await start($)
+  await clock.advance(19000)
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(0)
+  await clock.advance(1000)
+  await settle()
+
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(1)
+  expect(agentFiles(seen.logs)).toEqual([])
+})
+
+test('after a reload a failed pane stays', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  reloaded(seen, kept({ status: 'failed' }))
+  seen.agents = []
+  await start($)
+  await clock.advance(60000)
+  await settle()
+
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(0)
+  expect(seen.logs.has(LOG)).toBe(true)
+})
+
+test('after a reload a pane whose subagent is gone is closed with its files', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  reloaded(seen, kept({ images: [DIR + 'a1.img1.png'] }))
+  seen.agents = []
+  await start($)
+
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(1)
+  expect(agentFiles(seen.logs)).toEqual([])
+  expect(seen.runs.some(argv => argv[0] === '/bin/rm' && argv.includes(DIR + 'a1.img1.png'))).toBe(true)
+  expect(seen.state.value.value).toEqual([])
+})
+
+test('after a reload a subagent whose end neither copy heard of is shown finished, and its pane closes', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  reloaded(seen, kept())
+  seen.agents = [{ id: 'a1', status: 'killed', description: 'one' }]
+  await start($)
+  await clock.advance(0)
+  expect(seen.logs.get(LOG)).toBe('one\n\n✓ stopped\n')
+  await clock.advance(20000)
+  await settle()
+
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(1)
+})
+
+test('after a reload an agent whose pane was still to open gets it', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  reloaded(seen, kept({ pane: undefined }))
+  await start($)
+
+  expect(splits(seen.runs)).toEqual(['block:me --split=right'])
+  expect(seen.logs.get(LOG)).toBe('one\n')
+  expect(seen.state.value.value[0].pane).toBe('block:n1')
+})
+
+test('after a reload an agent whose pane was closed by hand gets no other, and is logged on', FULL, async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  reloaded(seen, kept({ pane: undefined, gaveUp: true }))
+  await start($)
+  await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' })
+  await clock.advance(0)
+  await settle()
+
+  expect(splits(seen.runs)).toEqual([])
+  expect(seen.logs.get(LOG)).toContain('⏺ Bash(ls)')
+})
+
+for (const [name, over] of [['open', {}], ['closed', { pane: undefined, gaveUp: true }]] as const) {
+  test('after a reload an idle teammate whose pane is ' + name + ' is woken into a fresh one', async ($, on) => {
+    const clock = mock.clock(on)
+    const seen = world(on, REX)
+    reloaded(seen, kept({ status: 'idle', doneAt: 2, spawn: { ...kept().spawn, teammate: true }, ...over }))
+    await start($)
+    await wake($, 'a1', 'go on')
+    await clock.advance(0)
+    await settle()
+
+    expect(closed(seen.runs, 'rex block close block:n1')).toBe(name === 'open' ? 1 : 0)
+    expect(splits(seen.runs).length).toBe(1)
+    expect(seen.logs.get(LOG)).toBe('one\nhaiku\n\n┃ go on\n')
+    // it goes idle again: it is still known for a teammate
+    await turnEnd($, 'a1')
+    await clock.advance(0)
+    await settle()
+    expect(seen.logs.get(LOG)).toContain('✓ idle')
+  })
+}
+
+test('a teammate whose idle pane has closed is kept, without a pane', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await teammate($)
+  await turnEnd($, 'a1')
+  await clock.advance(20000)
+  await settle()
+
+  expect(seen.state.value.value.map((one: any) => [one.id, one.status, one.pane, one.gaveUp])).toEqual([['a1', 'idle', undefined, true]])
+})
+
+test('a reload that turned panes off closes them', { options: { panes: 'off' } }, async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  reloaded(seen, kept(), kept({ id: 'a2', pane: 'block:n2', log: DIR + 'a2.log', inbox: DIR + 'a2.in', status: 'failed' }))
+  await start($)
+
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(1)
+  expect(closed(seen.runs, 'rex block close block:n2')).toBe(1)
+  expect(agentFiles(seen.logs)).toEqual([])
+  expect(seen.state.value.value).toEqual([])
+})
+
+test('a value of another shape is ignored', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  reloaded(seen, kept())
+  seen.state.value.shape = 'panes-0'
+  await start($)
+  expect(seen.runs).toEqual([])
+  expect(seen.children).toEqual([])
+  seen.spawned = { agentId: 'a2' }
+  await spawn($, 'two')
+
+  expect(seen.state.value).toMatchObject({ shape: 'panes-1', value: [{ id: 'a2' }] })
+})
+
+test('the first spawn after a reload does not sweep an adopted log', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  reloaded(seen, kept())
+  seen.logs.set(DIR + 'old.log', 'left by a crash')
+  seen.logs.set(DIR + 'a1.img1.png', 'pasted, not sent yet')
+  seen.spawned = { agentId: 'a2' }
+  // no start: the spawn is what takes the panes up
+  await spawn($, 'two')
+
+  expect([...seen.logs.keys()].sort()).toEqual([DIR + 'a1.img1.png', LOG, DIR + 'a2.log'])
+})
+
+test('a pane finished before the reload is a slot for an agent spawned after it', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, TMUX, undefined, { tmuxPanes: '%1 120 50\n%2 80 50\n' })
+  reloaded(seen, kept({ pane: '%2', spawnedAt: 8, status: 'completed', doneAt: 9 }))
+  await start($)
+  seen.spawned = { agentId: 'a2' }
+  await spawn($, 'two')
+  await clock.advance(0)
+
+  expect(closed(seen.runs, 'tmux kill-pane -t %2')).toBe(1)
+})
+
+test('handled is stored before the line is sent', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+  seen.order.length = 0
+  seen.type('stop\n')
+  await settle()
+
+  expect(seen.order.slice(0, 2)).toEqual(['kept 1', 'sent'])
+})
+
+test('a copy of the mod another has taken over from sends no line and keeps no pane it opens', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+  let release = () => {}
+  seen.layoutGate = new Promise<void>(resolve => { release = resolve })
+  await spawn($, 'two')
+  // the new copy claims what was kept
+  const taken = (seen.state = { ...seen.state, version: seen.state.version + 1 })
+  release()
+  await settle()
+  seen.type('stop\n')
+  await settle()
+
+  expect(closed(seen.runs, 'rex block close block:n2')).toBe(1)
+  expect(seen.sent).toEqual([])
+  expect(seen.logs.has(DIR + 'a2.log')).toBe(true)
+  expect(seen.state).toBe(taken)
+})
+
+for (const stateMode of ['throw', 'hang'] as const) {
+  test('a state that cannot be written fails no hook: ' + stateMode, async ($, on) => {
+    const clock = mock.clock(on)
+    const seen = world(on, REX)
+    seen.stateMode = stateMode
+    const started = spawnOnly($, 'one')
+    for (let i = 0; i < 10; i++) {
+      await settle()
+      await clock.advance(1000)
+    }
+    expect(await started).toMatchObject({ agentId: 'a1' })
+    seen.type('stop\n')
+    await settle()
+    await clock.advance(3000)
+    await settle()
+    expect(seen.sent.map(s => s.text)).toEqual(['stop'])
+    expect(await report($, 'a1', 'completed')).toEqual({ text: 'x' })
+    for (let i = 0; i < 40; i++) {
+      await clock.advance(1000)
+      await settle()
+    }
+
+    expect(closed(seen.runs, 'rex block close block:n1')).toBe(1)
+    expect(agentFiles(seen.logs)).toEqual([])
+  })
+}
+
+test('the session end keeps no agent', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+  expect(seen.state.value.value.length).toBe(1)
+  await $.session.end({ reason: 'exit' } as never)
+
+  expect(seen.state.value.value).toEqual([])
+})

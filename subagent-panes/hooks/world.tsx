@@ -85,6 +85,13 @@ export const world = (
     spawned: {} as Record<string, unknown>,
     // the session's agents as $.agent.list() answers them
     agents: [] as Array<Record<string, unknown>>,
+    // what $.state holds under the mod's key, as a reload finds it, and what its reads and writes do
+    state: { value: undefined as any, version: 0 },
+    stateMode: 'ok' as 'ok' | 'throw' | 'hang',
+    // while set, a read of it answers only once it settles
+    stateGate: undefined as undefined | Promise<void>,
+    // what happened to a typed line, in order: the count kept, the line sent
+    order: [] as string[],
     // every child held open so far, in the order they were started
     children: [] as Child[],
     // inboxes removed with their child still following them
@@ -159,6 +166,23 @@ export const world = (
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: seen.stepOutput === undefined ? null : { model: 'm', input_tokens: 9, output_tokens: seen.stepOutput } }
   })
   on('session.end', () => ({ sessionId: 's1' }))
+  on('session.start', (_: unknown, e: any) => ({ cwd: e.cwd }))
+  on('state.get', async () => {
+    if (seen.stateMode === 'throw') throw new Error('no state')
+    if (seen.stateMode === 'hang') return new Promise(() => undefined)
+    if (seen.stateGate) await seen.stateGate
+
+    return { value: { ...seen.state } }
+  })
+  on('state.set', (_: unknown, e: any) => {
+    if (seen.stateMode === 'throw') throw new Error('no state')
+    if (seen.stateMode === 'hang') return new Promise(() => undefined)
+    if (e.ifVersion !== undefined && e.ifVersion !== seen.state.version) return { value: { isSet: false, version: seen.state.version } }
+    seen.state = { value: JSON.parse(JSON.stringify(e.value)), version: seen.state.version + 1 }
+    seen.order.push('kept ' + e.value.value.map((one: any) => one.handled).join())
+
+    return { value: { isSet: true, version: seen.state.version } }
+  })
   on('fs.write', (_: unknown, e: any) => {
     seen.logs.set(e.path, e.text)
 
@@ -173,6 +197,7 @@ export const world = (
   })
   on('session.send', (_: unknown, e: any) => {
     seen.sent.push({ to: e.to, text: e.text })
+    seen.order.push('sent')
 
     if (e.text === 'stall') return new Promise(() => undefined)
     if (mode.sent === 'throw') throw new Error('gone')
@@ -221,9 +246,9 @@ export const world = (
     // an append that never answers
     if (mode.hang && argv[0] === '/bin/sh' && argv[2]?.startsWith('cat')) return new Promise(() => undefined)
     if (argv[0] === '/bin/sh' && argv[2]?.includes('for f in *.log *.in')) {
-      const dir = String(argv[3])
+      const dir = String(argv[4])
       const keep = argv.slice(5)
-      for (const path of [...seen.logs.keys()]) if (path.startsWith(dir + '/') && !keep.includes(path.slice(dir.length + 1))) seen.logs.delete(path)
+      for (const path of [...seen.logs.keys()]) if (path.startsWith(dir + '/') && !keep.some(id => path.startsWith(dir + '/' + id + '.'))) seen.logs.delete(path)
     }
     if (argv[0] === '/bin/rm') {
       for (const path of argv.slice(2)) {

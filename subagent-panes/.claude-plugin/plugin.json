@@ -6,6 +6,7 @@
     "name": "Neel Singh"
   },
   "license": "Apache-2.0",
+  "types": "./types/index.d.ts",
   "userConfig": {
     "panes": {
       "type": "string",

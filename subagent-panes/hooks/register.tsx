@@ -1,5 +1,7 @@
-import type { EngineInterface, Register } from 'claude-code'
+import type { AgentStatus, EngineInterface, Register } from 'claude-code'
 
+import type { Spawned, Status, StoredPane, Typed } from '../types'
+import { fromStored, panes as kept, SHAPE, toStored } from './stored'
 import { lines as readLines, type Lines } from './stream'
 import { detect, type PanesLayout, type Sys, type Terminal } from './terminals'
 
@@ -18,42 +20,20 @@ const OPEN_LIMIT_MS = 5000
 const SEND_LIMIT_MS = 3000
 // Removes the log and inbox files, and the pasted images, in the session's folder that no tracked pane owns.
 const LEFTOVERS =
-  'cd "$1" 2>/dev/null || exit 0; shift; for f in *.log *.in *.png; do [ -e "$f" ] || continue; k=0; for n in "$@"; do [ "$f" = "$n" ] && k=1; done; [ $k = 0 ] && rm -f "$f"; done; exit 0'
+  'cd "$1" 2>/dev/null || exit 0; shift; for f in *.log *.in *.png; do [ -e "$f" ] || continue; k=0; for n in "$@"; do case "$f" in "$n".*) k=1;; esac; done; [ $k = 0 ] && rm -f "$f"; done; exit 0'
 const MAX_LINE = 240
 const MAX_REPLY_LINES = 12
 const MAX_REPLY_CHARS = 1200
 
-// A teammate between turns is idle: shown finished, closed like a completed pane, and given a fresh one when a message wakes it.
-type Status = 'completed' | 'failed' | 'stopped' | 'idle'
-// An agent the mod follows. Its log is written from the spawn on; its pane (a terminal's
-// id for it) comes later, from the queue, and may never come.
-type Pane = {
-  id: string
-  title: string
+// An agent the mod follows: what a reload keeps of it, and what is under way.
+export type Pane = StoredPane & {
   // The terminal the session is in; the agent has no pane unless it answers.
   terminal: Terminal
-  pane?: string
-  // Counts spawns and reports in one order: a finished pane is a slot only for an agent spawned after its report.
-  spawnedAt: number
-  status?: Status
-  // The pane could not be opened, or the person closed it: its files go when the agent reports.
-  gaveUp?: boolean
-  log: string
-  inbox: string
-  // How many lines of the inbox were taken, blank ones included.
-  handled: number
   // The child that hands on the lines typed in the pane, while it runs, and the last one's delivery.
   inboxLines?: Lines
   delivering?: Promise<void>
-  root: string
-  home: string
   // A step of the agent's loop in progress: its reply is read when it ends.
   step?: { done: Promise<void>; end: () => void }
-  // The uuid of the last message of the agent read, and the last text shown from it.
-  after?: string
-  lastText: string
-  // When the agent reported completed or stopped (a count): the pane is a slot the next pane may take, oldest first. A failed pane has none.
-  doneAt?: number
   timer?: { cancel: () => void }
   // What the last thing written was (a tool call's id, or nothing): a result goes under its own call only while that call's line is still the last.
   tail: string
@@ -61,28 +41,9 @@ type Pane = {
   running: number
   // The group line the calls since the last sentence are summed up in (summary detail).
   group?: Group
-  groups: number
-  // The last token figure sent to the viewer, and the output tokens of the steps so far.
-  tokens: number
-  out: number
-  // The word the input line is addressed to: the agent's name, else its type, else none.
-  name: string
   // What went wrong in the current opening, written to why.txt when it ends badly or oddly.
   notes: string[]
-  // What it was followed from: a teammate woken from idle is followed again from it.
-  spawn: Spawned
-  // Messages typed in the pane that the agent has not read yet, oldest first, and how many were typed.
-  queued: Typed[]
-  typed: number
-  // The images pasted in the pane and handed to the agent: files beside the inbox, removed with it.
-  images: string[]
-  // The footer last sent to the viewer (branch, changes, directory); undefined until the first.
-  where?: string
 }
-
-// A message typed in the pane, from its send until the agent reads it. `shown`: its lines are in
-// the log; `read`: the agent read it before they were.
-type Typed = { id: string; text: string; shown?: boolean; read?: boolean }
 
 // The tool calls between two sentences, shown as one growing line: parts in order of first use.
 type Group = { id: string; parts: Map<string, { name: string; n: number }>; failed: number }
@@ -243,12 +204,13 @@ const clip = (text: string) => {
   return (cut ? out + '…' : out).split('\n').map(cap).join('\n')
 }
 
-// The layout option. Changing it reloads the mod.
+// The panes and layout options. Changing one reloads the mod.
+let off = false
 let layout: PanesLayout = 'split'
 // A teammate in a terminal pane of its own runs no loop here: its id is its address.
 export const hasOwnPane = (a: { agentId?: string; teammateId?: string }) => a.teammateId !== undefined && a.agentId === a.teammateId
 
-// Module state: a reload forgets the panes that are open, which then stay until closed by hand.
+// Module state, which a reload forgets: what it needs of the agents is kept in $.state (save), and taken up again from there (adopt).
 const held = new Map<string, Pane>()
 // Panes open one at a time, in spawn order, detached: no spawn waits for a terminal.
 let placing: Promise<unknown> = Promise.resolve()
@@ -278,6 +240,55 @@ const sysOf = ($: EngineInterface): Sys => ({
   run: (argv, stdin) => $.process.run(argv, stdin === undefined ? LIMIT : { stdin, ...LIMIT }),
 })
 
+// Where the followed agents are kept. The same as the atom's own reference, spelled out here
+// because the engine wants the name literal beside the call.
+const KEPT = { plugin: 'subagent-panes', key: 'panes' } as const
+// Whether what an earlier copy of the mod kept has been taken up: nothing is written over it before.
+let adopted = false
+// The version the last write left. Each write is made only while it stands: a reload can leave this
+// copy running to the end of a hook in progress, and the copy that took over has written since.
+let version: number | undefined
+let superseded = false
+let saving: Promise<unknown> = Promise.resolve()
+let nextSave: Promise<boolean> | undefined
+
+// Keeps the followed agents for the copy of the mod a reload starts: one write at a time, each of
+// what stands as it begins, so calls that come meanwhile share the next. Answers false only when
+// another copy has taken over; a write that fails changes nothing else.
+const save = ($: EngineInterface): Promise<boolean> => {
+  if (!adopted) return Promise.resolve(true)
+  if (nextSave) return nextSave
+  const mine = saving.then(async () => {
+    nextSave = undefined
+    if (superseded) return false
+    try {
+      // An idle teammate whose pane has closed has no files, but a message may still wake it.
+      const closed = [...resting.values()].filter(pane => !held.has(pane.id)).map(pane => ({ ...pane, pane: undefined, gaveUp: true }))
+      const value = { shape: SHAPE, value: [...held.values(), ...closed].map(toStored) }
+      const at = version
+      const done = await within($, LIMIT.timeoutMs, $.state.set(KEPT, value, at === undefined ? {} : { ifVersion: at }))
+      // No answer: it may have landed or not, so the next write asks for no version.
+      version = done?.version
+      if (!done || done.isSet) return true
+      // A version below the last one is a value started over, not another copy's.
+      if (at === undefined || done.version < at) return true
+      superseded = true
+      // Nor does this copy open anything more.
+      ending = true
+
+      return false
+    } catch {
+      version = undefined
+
+      return true
+    }
+  })
+  nextSave = mine
+  saving = mine
+
+  return mine
+}
+
 const write = async ($: EngineInterface, pane: Pane, raw: string) => {
   await sysOf($).run(['/bin/sh', '-c', 'cat >> "$1"', 'sh', pane.log], raw).catch(() => undefined)
 }
@@ -306,6 +317,8 @@ const count = async ($: EngineInterface, pane: Pane, tool: string) => {
   const part = group.parts.get(key)
   if (part) part.n++
   else group.parts.set(key, { name: head(oneLine(tool), 40), n: 1 })
+  // Its id is never given again, over a reload either: the viewer would replace this line.
+  if (fresh) void save($)
   await mark($, pane, GROUP + group.id + ' ', groupText(group), fresh)
 
   return group
@@ -405,6 +418,7 @@ const took = ($: EngineInterface, agentId: string, text: string) => {
     if (at < 0) continue
     rest = rest.slice(0, at) + rest.slice(at + typed.text.length)
     pane.queued.splice(pane.queued.indexOf(typed), 1)
+    void save($)
     // In the agent's chain, behind the lines of the message itself.
     later(agentId, async () => {
       if (typed.shown) await mark($, pane, GROUP + typed.id + ' ', READ)
@@ -421,6 +435,7 @@ const pull = async ($: EngineInterface, agentId: string) => {
   const found = await $.session.messages(pane.after ? { agentId, after: pane.after } : { agentId, last: 4096 })
   if (!Array.isArray(found)) return
   const said: string[] = []
+  const from = pane.after
   for (const message of found) {
     if (message.uuid) pane.after = message.uuid
     if (message.role !== 'assistant') continue
@@ -432,16 +447,21 @@ const pull = async ($: EngineInterface, agentId: string) => {
     // A block: a blank line, then ⏺ and the text, its further lines indented under it.
     said.push('\n⏺ ' + text.split('\n').map(row => (row ? '  ' + row : row)).join('\n').slice(2))
   }
+  // Kept before it is shown, so that no two copies of the mod show it.
+  if (pane.after !== from && !(await save($))) return
   if (said.length) await append($, agentId, said.join('\n'))
 }
 
 // Through the agent's chain, so a line being appended cannot recreate the log after it. It takes
 // its place there at once, with the pane's close still going on: a teammate woken meanwhile waits
 // for it before it writes a log of the same name. The inbox child ends first: tail would go on
-// waiting for a removed file.
-const removeFiles = async ($: EngineInterface, pane: Pane, closing?: Promise<void>) => {
+// waiting for a removed file. Every caller has forgotten the agent, which is kept no longer from
+// here on; where another copy of the mod has it now, the files are that copy's.
+const removeFiles = async ($: EngineInterface, pane: Pick<Pane, 'id' | 'log' | 'inbox' | 'images' | 'inboxLines'>, closing?: Promise<void>) => {
   await enqueue(pane.id, async () => {
+    const mine = save($)
     await closing?.catch(() => undefined)
+    if (!(await mine)) return
     await unlisten($, pane)
     await sysOf($).run(['/bin/rm', '-f', pane.log, pane.inbox, ...pane.images]).catch(() => undefined)
   })
@@ -468,8 +488,9 @@ const within = async <T,>($: EngineInterface, ms: number, wait: Promise<T>): Pro
 // answered there when it cannot be delivered.
 const deliver = async ($: EngineInterface, pane: Pane, line: string) => {
   // Counted before it is sent, blank or not: a line is never sent twice, and a child started again
-  // knows where to go on.
+  // knows where to go on. So does another copy of the mod, which sends it if it has taken over.
   pane.handled++
+  if (!(await save($))) return
   // The viewer puts each pasted image's file after the text, a unit separator before each.
   const [typed = '', ...files] = line.split(IMAGE)
   if (typed.trim() === '') return
@@ -499,6 +520,7 @@ const deliver = async ($: EngineInterface, pane: Pane, line: string) => {
     // The calls after it are a new group, under it.
     pane.group = undefined
     entry.shown = true
+    void save($)
     await mark($, pane, GROUP + entry.id + ' ', entry.read ? READ : QUEUED)
   })
 }
@@ -524,7 +546,7 @@ const listen = ($: EngineInterface, pane: Pane) => {
 }
 
 // Ends that child. One that does not answer is waited for no longer than a terminal call.
-const unlisten = async ($: EngineInterface, pane: Pane) => {
+const unlisten = async ($: EngineInterface, pane: Pick<Pane, 'inboxLines'>) => {
   if (pane.inboxLines) await within($, LIMIT.timeoutMs, pane.inboxLines.close())
 }
 
@@ -544,15 +566,11 @@ const poll = async ($: EngineInterface) => {
   await tokens($, [...held.values()]).catch(() => undefined)
 }
 
-// Starts the agent's log at its spawn, so nothing it does is lost whether or not a pane opens
-// for it. Nothing here calls the terminal.
-const track = async ($: EngineInterface, input: { agentId: string; title: string; model: string; prompt: string; name: string; spawnedAt: number; teammate?: boolean; after?: string }): Promise<{ agent: Pane; title: string } | undefined> => {
-  const sys = sysOf($)
-  // A spawn after a session end is a new session in this module.
-  ending = false
+// What the session's environment says: whether the mod is off there, and the terminal it is in,
+// which tells what goes wrong in its calls to the notes it is given.
+const surroundings = async ($: EngineInterface) => {
   const home = await $.env.get('HOME')
-  if (!home || (await $.env.get('SUBAGENT_PANES')) === 'off' || held.has(input.agentId)) return undefined
-  const notes: string[] = []
+  const isOff = !home || (await $.env.get('SUBAGENT_PANES')) === 'off'
   // What a viewer started without a shell must be handed, of what is set here.
   const viewerEnv: Record<string, string> = {}
   for (const [name, value] of [
@@ -562,17 +580,34 @@ const track = async ($: EngineInterface, input: { agentId: string; title: string
   ] as const) {
     if (value !== undefined) viewerEnv[name] = value
   }
-  const terminal = detect(
-    {
-      TMUX_PANE: await $.env.get('TMUX_PANE'),
-      ITERM_SESSION_ID: await $.env.get('ITERM_SESSION_ID'),
-      TERM_PROGRAM: await $.env.get('TERM_PROGRAM'),
-      REX_BLOCK: await $.env.get('REX_BLOCK'),
-      viewerEnv,
-    },
-    { ...sys, note: line => void notes.push(line) },
-    layout,
-  )
+  const env = {
+    TMUX_PANE: await $.env.get('TMUX_PANE'),
+    ITERM_SESSION_ID: await $.env.get('ITERM_SESSION_ID'),
+    TERM_PROGRAM: await $.env.get('TERM_PROGRAM'),
+    REX_BLOCK: await $.env.get('REX_BLOCK'),
+    viewerEnv,
+  }
+
+  return { home: home ?? '', isOff, terminal: (notes: string[]) => detect(env, { ...sysOf($), note: line => void notes.push(line) }, layout) }
+}
+
+const startPoller = ($: EngineInterface) => {
+  try {
+    poller ??= $.clock.every(POLL_MS, () => void poll($))
+  } catch {
+    // No clock: no footer and no token figures, and an inbox child that dies is not replaced.
+  }
+}
+
+// Starts the agent's log at its spawn, so nothing it does is lost whether or not a pane opens
+// for it. Nothing here calls the terminal.
+const track = async ($: EngineInterface, input: Spawned): Promise<Pane | undefined> => {
+  const sys = sysOf($)
+  // A spawn after a session end is a new session in this module.
+  ending = superseded
+  const { home, isOff, terminal: detected } = await surroundings($)
+  const notes: string[] = []
+  const terminal = isOff || held.has(input.agentId) ? undefined : detected(notes)
   if (!terminal) return undefined
   const dir = home + '/.cache/claude-subagent-panes/' + (await $.session.id())
   const log = dir + '/' + input.agentId + '.log'
@@ -584,8 +619,10 @@ const track = async ($: EngineInterface, input: { agentId: string; title: string
     ready = (async () => {
       // Only the person may read what the subagents did.
       await sys.run(['/bin/mkdir', '-p', '-m', '700', dir])
-      // After a reload or a crash: files of panes this module does not track.
-      const keep = [...held.values()].flatMap(p => [p.log, p.inbox]).map(path => path.slice(dir.length + 1))
+      // Files of agents the mod does not follow, as a crash leaves them. Those a reload left are
+      // taken up first; where that has not come to an end, nothing is swept.
+      if (!(await caughtUp($))) return
+      const keep = [...held.values()].map(p => p.log.slice(dir.length + 1, -'.log'.length))
       await sys.run(['/bin/sh', '-c', LEFTOVERS, 'sh', dir, ...keep]).catch(() => undefined)
     })()
     prepared.set(dir, ready)
@@ -602,19 +639,14 @@ const track = async ($: EngineInterface, input: { agentId: string; title: string
     root, home, lastText: '', tail: '', running: 0, groups: 0, tokens: 0, out: 0, name: input.name, spawn: input, after: input.after, notes, queued: [], typed: 0, images: [],
   }
   held.set(input.agentId, agent)
-  try {
-    poller ??= $.clock.every(POLL_MS, () => void poll($))
-  } catch {
-    // No clock: no footer and no token figures, and an inbox child that dies is not replaced.
-  }
+  void save($)
+  startPoller($)
 
-  return { agent, title }
+  return agent
 }
 
 // Openings that found the window full, in spawn order. They wait for a pane to finish or close.
 const waiting: Pane[] = []
-
-type Spawned = Parameters<typeof track>[1]
 
 // Agents whose spawn could not be followed, by id. A teammate's spawn has its $.process.run
 // calls aborted once the spawn has started, so its log and pane wait for its first tool call,
@@ -648,25 +680,29 @@ const woke = (text: string) => {
     .join('\n\n')
 }
 
-// Follows a started agent: its log now, its pane in the queue's turn, in spawn order. Where the
-// log cannot be set up and `retry` is set, the agent is kept for its first tool call.
-const follow = async ($: EngineInterface, input: Spawned, retry: boolean) => {
-  looked.add(input.agentId)
-  // The place in the queue is taken now, in spawn order; the work behind it is detached.
-  let tracked: (found: { agent: Pane; title: string } | undefined) => void = () => {}
-  const found = new Promise<{ agent: Pane; title: string } | undefined>(resolve => {
-    tracked = resolve
-  })
+// Gives an agent's pane its place in the queue, before what it is waited for from is known.
+const queue = ($: EngineInterface, found: Promise<Pane | undefined>) => {
   placing = placing
     .then(async () => {
-      const mine = await found
-      if (mine && (await place($, mine.agent))) {
-        waiting.push(mine.agent)
+      const agent = await found
+      if (agent && (await place($, agent))) {
+        waiting.push(agent)
         // A pane may have finished or closed while this opening was looking: try again at once.
         kick($)
       }
     })
     .catch(() => undefined)
+}
+
+// Follows a started agent: its log now, its pane in the queue's turn, in spawn order. Where the
+// log cannot be set up and `retry` is set, the agent is kept for its first tool call.
+const follow = async ($: EngineInterface, input: Spawned, retry: boolean) => {
+  looked.add(input.agentId)
+  // The place in the queue is taken now, in spawn order; the work behind it is detached.
+  let tracked: (agent: Pane | undefined) => void = () => {}
+  queue($, new Promise<Pane | undefined>(resolve => {
+    tracked = resolve
+  }))
   await track($, input).then(tracked, () => {
     tracked(undefined)
     if (retry && !ending) pending.set(input.agentId, input)
@@ -737,7 +773,7 @@ const giveUp = ($: EngineInterface, agent: Pane) => {
   if (agent.status !== undefined) {
     held.delete(agent.id)
     void removeFiles($, agent)
-  }
+  } else void save($)
 }
 
 // The person closed that pane. An agent still running goes on being logged, with no other pane; one
@@ -844,6 +880,13 @@ const openOnce = async (
   agent.pane = pane
   heedClosings($, agent.terminal)
   listen($, agent)
+  if (!(await save($))) {
+    // The mod was reloaded meanwhile: the new copy knows of no pane, and opens one itself.
+    agent.pane = undefined
+    await agent.terminal.close(pane)
+
+    return {}
+  }
   const old = plan.reuse ? [...held.values()].find(p => p.pane === plan.reuse) : undefined
   if (old) {
     old.timer?.cancel()
@@ -867,20 +910,133 @@ const closeAgent = async ($: EngineInterface, agentId: string) => {
   kick($)
 }
 
+// The agent has finished: what is left to show of it, how it ended, and its 20 s.
+const finish = ($: EngineInterface, agentId: string, status: Status, text: string) =>
+  later(agentId, async () => {
+    // An agent the mod does not follow has nothing to show or to close.
+    const pane = held.get(agentId)
+    if (!pane) return
+    // The last thing it said, so the report below is not shown a second time.
+    await pull($, agentId).catch(() => undefined)
+    await tokens($, [pane], true).catch(() => undefined)
+    // What it never read says so, in place of its (queued).
+    for (const typed of pane.queued.splice(0)) if (typed.shown) await mark($, pane, GROUP + typed.id + ' ', UNREAD)
+    const said = text.trim()
+    const same = pane.lastText !== '' && pane.lastText === said
+    await append($, agentId, '\n' + (status === 'failed' ? '✗ ' : '✓ ') + status + (same || said === '' ? '' : '\n\n' + clip(text)))
+    // Left open long enough to read, then closed (a pane not yet open starts the 20 s when it opens).
+    armClose($, pane)
+    // A pane that could not be opened leaves no log behind.
+    if (pane.gaveUp) giveUp($, pane)
+  })
+
+// How an agent the engine lists as ended would have reported.
+const ENDED: Partial<Record<AgentStatus, Status>> = { completed: 'completed', failed: 'failed', killed: 'stopped' }
+
+// Reads what an earlier copy of the mod kept, and writes it back: from then on that copy's own
+// writes are refused, and it leaves the agents to this one.
+const claim = async ($: EngineInterface): Promise<StoredPane[]> => {
+  let found: StoredPane[] = []
+  for (let tries = 0; tries < 3; tries++) {
+    const got = await within($, LIMIT.timeoutMs, $.state.get(KEPT))
+    // Nothing kept, as in every new session, or no answer.
+    if (!got?.value) {
+      version = got?.version
+
+      return []
+    }
+    found = got.value.shape === SHAPE ? got.value.value : kept.initial
+    const done = await within($, LIMIT.timeoutMs, $.state.set(KEPT, { shape: SHAPE, value: found }, { ifVersion: got.version })).catch(() => undefined)
+    version = done?.isSet ? done.version : undefined
+    if (!done || done.isSet) break
+  }
+
+  return found
+}
+
+// Takes up the agents an earlier copy of the mod followed, as they were: each pane is held again,
+// or closed where the mod is off now or its agent has gone.
+const adopt = async ($: EngineInterface) => {
+  const stored = (await claim($)).filter(one => !held.has(one.id))
+  if (stored.length === 0) return
+  const { isOff, terminal: detected } = await surroundings($)
+  // Where the engine does not say which agents there are, none is taken for gone.
+  const agents = await within($, LIMIT.timeoutMs, $.agent.list().catch(() => undefined))
+  for (const one of stored) clockSeq = Math.max(clockSeq, one.spawnedAt, one.doneAt ?? 0)
+  for (const one of stored) {
+    // Its next call must not take it up a second time.
+    looked.add(one.id)
+    const notes: string[] = []
+    const terminal = detected(notes)
+    const info = agents?.find(agent => agent.id === one.id)
+    const gone = one.status === undefined && agents !== undefined && !info
+    if (off || isOff || !terminal || gone) {
+      void removeFiles($, one, one.pane ? terminal?.close(one.pane) : undefined)
+      continue
+    }
+    const agent = Object.assign(fromStored(one, terminal), { notes })
+    // The next message wakes it into a fresh pane, whether or not this one is still open then.
+    if (agent.status === 'idle') resting.set(agent.id, agent)
+    // It had finished and has no pane to come.
+    if (agent.status !== undefined && agent.gaveUp) {
+      void removeFiles($, agent)
+      continue
+    }
+    held.set(agent.id, agent)
+    // Its report came to neither copy.
+    const ended = agent.status === undefined && info ? ENDED[info.status] : undefined
+    if (ended) {
+      agent.status = ended
+      if (ended !== 'failed') agent.doneAt = ++clockSeq
+      finish($, agent.id, ended, '')
+    }
+    if (agent.pane) {
+      heedClosings($, terminal)
+      listen($, agent)
+      if (!ended) armClose($, agent)
+    } else if (!agent.gaveUp) queue($, Promise.resolve(agent))
+  }
+  if (held.size) startPoller($)
+}
+
+// Whether what a reload left has been taken up, waited for no longer than a terminal call. The
+// first event to come starts it: a reload in the middle of an agent's turn may bring a call of
+// that agent before the session's start.
+let adoption: Promise<void> | undefined
+const caughtUp = async ($: EngineInterface) => {
+  if (adopted) return true
+  adoption ??= adopt($)
+    .catch(() => undefined)
+    .then(() => {
+      adopted = true
+      if (held.size || looked.size) void save($)
+    })
+  await within($, LIMIT.timeoutMs, adoption)
+
+  return adopted
+}
+
 export const register: Register = (on, options) => {
-  const off = options.panes === 'off'
+  off = options.panes === 'off'
   const full = options.detail === 'full'
   layout = options.layout === 'float' || options.layout === 'tab' ? options.layout : 'split'
+
+  // Raised again by a reload: the panes that were open are taken up, or closed.
+  on('session.start', async ($, e, next) => {
+    const started = await next(e)
+    await caughtUp($)
+
+    return started
+  })
 
   on('agent.spawn', async ($, e, next) => {
     const started = await next(e)
     if (!off && 'agentId' in started && started.agentId) {
       // Marked as looked up, so no later event of its takes it up either.
-      if (hasOwnPane(started)) {
-        looked.add(started.agentId)
-
-        return started
-      }
+      looked.add(started.agentId)
+      if (hasOwnPane(started)) return started
+      // The count goes on from the one a reload left.
+      await caughtUp($)
       // The moment of the spawn is taken now, before any wait: a report that comes while this
       // agent's log is being set up must not make that agent's pane a slot for it.
       const input = { agentId: started.agentId, title: e.description || 'subagent', model: started.model, prompt: e.prompt, name: addressee(e.name) || addressee(e.subagentType), spawnedAt: ++clockSeq, teammate: e.isTeammate === true }
@@ -892,6 +1048,7 @@ export const register: Register = (on, options) => {
 
   on('tool.call', async ($, e, next) => {
     const agentId = e.agentId
+    const isReady = !off && agentId ? await caughtUp($) : false
     // An agent whose spawn could not be followed is followed from its first call, with this call's $.
     const late = agentId ? pending.get(agentId) : undefined
     if (late && agentId) {
@@ -900,7 +1057,7 @@ export const register: Register = (on, options) => {
     }
     // An agent with no spawn (a forked skill, such as /code-review's reviewer) is followed from
     // its first call, as the engine lists it, headed by the text its turn started with.
-    if (!off && agentId && !late && !looked.has(agentId) && !held.has(agentId)) {
+    if (isReady && agentId && !late && !looked.has(agentId) && !held.has(agentId)) {
       looked.add(agentId)
       const info = (await $.agent.list().catch(() => [])).find(a => a.id === agentId)
       const prompt = skillText(opening.get(agentId) ?? '')
@@ -994,8 +1151,9 @@ export const register: Register = (on, options) => {
     const report = await next(e)
     const agentId = e.agentId
     const status = e.status
+    if (!off) await caughtUp($)
     pending.delete(agentId)
-    resting.delete(agentId)
+    const rested = resting.delete(agentId)
     const mine = held.get(agentId)
     if (mine) {
       mine.status = status
@@ -1003,22 +1161,8 @@ export const register: Register = (on, options) => {
       // A finished pane is a slot for the openings that wait.
       if (mine.pane) kick($)
     }
-    later(agentId, async () => {
-      // An agent the mod does not follow has nothing to show or to close.
-      const pane = held.get(agentId)
-      if (!pane) return
-      // The last thing it said, so the report below is not shown a second time.
-      await pull($, agentId).catch(() => undefined)
-      await tokens($, [pane], true).catch(() => undefined)
-      // What it never read says so, in place of its (queued).
-      for (const typed of pane.queued.splice(0)) if (typed.shown) await mark($, pane, GROUP + typed.id + ' ', UNREAD)
-      const same = pane.lastText !== '' && pane.lastText === String(e.text ?? '').trim()
-      await append($, agentId, '\n' + (status === 'failed' ? '✗ ' : '✓ ') + status + (same ? '' : '\n\n' + clip(String(e.text ?? ''))))
-      // Left open long enough to read, then closed (a pane not yet open starts the 20 s when it opens).
-      armClose($, pane)
-      // A pane that could not be opened leaves no log behind.
-      if (pane.gaveUp) giveUp($, pane)
-    })
+    if (mine || rested) void save($)
+    finish($, agentId, status, String(e.text ?? ''))
 
     return report
   })
@@ -1029,7 +1173,7 @@ export const register: Register = (on, options) => {
     const stored = await next(e)
     try {
       const agentId = e.agentId
-      if (!off && agentId && e.door !== 'queue' && (e.door === 'delivery' || e.message.name === 'queued_command') && held.get(agentId)?.queued.length) {
+      if (!off && agentId && e.door !== 'queue' && (e.door === 'delivery' || e.message.name === 'queued_command') && (await caughtUp($)) && held.get(agentId)?.queued.length) {
         took($, agentId, e.message.content.map(block => (block.type === 'text' ? block.text : '')).join('\n'))
       }
     } catch {
@@ -1044,11 +1188,13 @@ export const register: Register = (on, options) => {
   on('turn.complete', async ($, e, next) => {
     const done = await next(e)
     const agentId = e.agentId
+    if (!off && agentId) await caughtUp($)
     const pane = agentId ? held.get(agentId) : undefined
     if (!off && agentId && pane?.spawn.teammate && pane.status === undefined) {
       resting.set(agentId, pane)
       pane.status = 'idle'
       pane.doneAt = ++clockSeq
+      void save($)
       if (pane.pane) kick($)
       later(agentId, async () => {
         if (held.get(agentId) !== pane) return
@@ -1067,6 +1213,7 @@ export const register: Register = (on, options) => {
   // more), and the turn gets a fresh one headed by the message. One never followed yet is too.
   on('turn.start', async ($, e, next) => {
     const agentId = e.agentId
+    if (!off && agentId) await caughtUp($)
     if (!off && agentId && !looked.has(agentId) && !held.has(agentId)) opening.set(agentId, e.text)
     const was = agentId ? resting.get(agentId) : undefined
     const woken = was?.spawn ?? (agentId ? pending.get(agentId) : undefined)
@@ -1084,6 +1231,7 @@ export const register: Register = (on, options) => {
   // What the agent says is read after each step of its loop, detached like the rest.
   on('turn.step', async function* ($, e, next) {
     const agentId = e.agentId
+    if (!off && agentId) await caughtUp($)
     const pane = agentId ? held.get(agentId) : undefined
     let end = () => {}
     if (!off && pane) pane.step = { done: new Promise<void>(resolve => { end = resolve }), end }
@@ -1092,7 +1240,11 @@ export const register: Register = (on, options) => {
       const stream = next(e)
       for await (const chunk of stream) yield chunk
       const result = await stream.result
-      if (pane) pane.out += Number(result?.usage?.output_tokens) || 0
+      const output = Number(result?.usage?.output_tokens) || 0
+      if (pane && output) {
+        pane.out += output
+        void save($)
+      }
       if (!off && agentId && held.has(agentId)) later(agentId, () => pull($, agentId))
 
       return result
@@ -1106,6 +1258,8 @@ export const register: Register = (on, options) => {
   // once, so many cannot use up the end's time limit. A pane whose agent failed stays,
   // and every agent's files go, a pane or not.
   on('session.end', async ($, e, next) => {
+    // Panes a reload left and nothing has taken up yet close with the session too.
+    await caughtUp($)
     try {
       poller?.cancel()
     } catch {
@@ -1127,12 +1281,16 @@ export const register: Register = (on, options) => {
     opening.clear()
     waiting.length = 0
     await Promise.all([
+      // No agent is left to keep.
+      save($),
       unheard && within($, LIMIT.timeoutMs, unheard),
       ...panes.map(pane =>
         // An agent that never reported counts as stopped.
         removeFiles($, pane, pane.pane && (pane.status ?? 'stopped') !== 'failed' ? pane.terminal.close(pane.pane) : undefined),
       ),
     ]).catch(() => undefined)
+    // Whether the engine starts the kept values over for the next session is its own affair.
+    version = undefined
 
     return next(e)
   })
