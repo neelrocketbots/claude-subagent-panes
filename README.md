@@ -24,7 +24,7 @@ Works in tmux, iTerm2 and Rex; nested, the innermost wins. Anywhere else Claude 
 - [Layout](#layout) does not apply, and no pane waits for room.
 - A session with nothing on screen, such as `claude -p`, gets no panes.
 
-Only Rex has been run for real among the terminals. tmux and iTerm2 have run against fakes, and tmux below 3.0 has not been tried.
+Among the terminals, only Rex has been run by hand. tmux is tested in CI against a real server; iTerm2 still only against fakes, and tmux below 3.0 has not been tried.
 
 In Rex the pane's viewer is started without a shell, so your shell's startup files do not run for it. It is given Claude Code's `PATH`, so it finds `perl`, `git` and the clipboard tools where the session does, and `SUBAGENT_PANES_IMAGES` and `SUBAGENT_PANES_PASTE` when they are set there.
 
@@ -126,7 +126,7 @@ When a pane does not open, the reason is in `~/.cache/claude-subagent-panes/<ses
 
 ## Development
 
-`bash scripts/check.sh` validates and tests the mod and its viewer (CI runs it on macOS).
+`bash scripts/check.sh` validates and tests the mod and its viewer. CI runs it on macOS for pull requests and pushes to `main`, and once a week. The tmux test needs tmux and Node 22.18 or later; without them it says it was skipped, and CI fails instead.
 
 ## Licence
 

@@ -4,6 +4,9 @@ on:
   pull_request:
   push:
     branches: [main]
+  # Weekly too: Claude Code is installed unpinned, so it can break the mod with no commit here.
+  schedule:
+    - cron: '17 6 * * 1'
 
 permissions:
   contents: read
@@ -19,4 +22,7 @@ jobs:
         with:
           node-version: 22
       - run: npm install -g @anthropic-ai/claude-code
+      - run: brew install tmux
       - run: bash scripts/check.sh
+        env:
+          REQUIRE_TMUX: 1
