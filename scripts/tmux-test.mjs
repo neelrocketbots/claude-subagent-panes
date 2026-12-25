@@ -54,11 +54,13 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => p
 
 const check = (ok, what) => {
   if (!ok) throw new Error(what)
+  // What failed before this went well is not why the next one fails.
+  failed = ''
 }
 // A pane's program starts and draws in its own time.
 const until = async (ok, what) => {
   for (let tries = 0; tries < 100; tries++) {
-    if (ok()) return
+    if (ok()) return check(true)
     await sleep(50)
   }
   throw new Error(what)
