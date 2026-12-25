@@ -51,6 +51,11 @@ subtest 'footer' => sub {
   like(foot(), qr/\e\[33m\xc2\xb12\e\[0m/, 'changes are yellow');
 };
 
+subtest 'a picture fits its box' => sub {
+  is_deeply([fit([undef, 100, 100], 40, 6)], [12, 6]);
+  is_deeply([fit([undef, 1000, 100], 40, 6)], [40, 2], 'a wide one is held by the columns');
+};
+
 subtest 'a finishing line ends the live state' => sub {
   for my $mark ("\xe2\x9c\x93", "\xe2\x9c\x97") {
     ($state, $n) = ('live', 2);

@@ -2,7 +2,8 @@
 # Pane view for one subagent: follows LOG in a scrolling area and keeps an
 # input line at the bottom; a line you enter is appended to INBOX.
 # Requiring this file only defines its functions (scripts/pane-unit.pl does).
-use strict; use warnings;
+use strict;
+use warnings;
 use Encode qw(decode encode);
 use File::Copy ();
 use MIME::Base64 ();
@@ -267,16 +268,34 @@ sub paint {
   $n++;
   return "\e[1m$l\e[0m" if $n == 1;
   return "\e[2m$l\e[0m" if $n == 2;
-  if ($l =~ /^\xe2\x94\x83(?: |$)/) { $res = 0; return "\e[2m$l\e[0m" }
+  if ($l =~ /^\xe2\x94\x83(?: |$)/) {
+    $res = 0;
+    return "\e[2m$l\e[0m";
+  }
   my $was = $res;
   $res = 0;
   if ($l =~ /^\xe2\x8f\xba ([\w-]+)(\(.*|)$/) { return "\e[32m\xe2\x8f\xba\e[0m \e[1m$1\e[0m$2" }
   return "\e[97m\xe2\x8f\xba\e[0m " . substr($l, 4) if $l =~ /^\xe2\x8f\xba /;
-  if ($l =~ /^  \xe2\x8e\xbf  (?:[\w-]+(?:\(.*?\))?: )?Error/) { $res = 1; return "\e[31m$l\e[0m" }
-  if ($l =~ /^  \xe2\x8e\xbf/) { $res = 1; return "\e[2m$l\e[0m" }
-  if ($was and $l =~ /^     \S/) { $res = 1; return "\e[2m$l\e[0m" }
-  if ($l =~ /^\xe2\x9c\x93/) { $state = 'done'; return "\e[32m$l\e[0m" }
-  if ($l =~ /^\xe2\x9c\x97/) { $state = 'done'; return "\e[31m$l\e[0m" }
+  if ($l =~ /^  \xe2\x8e\xbf  (?:[\w-]+(?:\(.*?\))?: )?Error/) {
+    $res = 1;
+    return "\e[31m$l\e[0m";
+  }
+  if ($l =~ /^  \xe2\x8e\xbf/) {
+    $res = 1;
+    return "\e[2m$l\e[0m";
+  }
+  if ($was and $l =~ /^     \S/) {
+    $res = 1;
+    return "\e[2m$l\e[0m";
+  }
+  if ($l =~ /^\xe2\x9c\x93/) {
+    $state = 'done';
+    return "\e[32m$l\e[0m";
+  }
+  if ($l =~ /^\xe2\x9c\x97/) {
+    $state = 'done';
+    return "\e[31m$l\e[0m";
+  }
   return "\e[36m$l\e[0m" if $l =~ /^> /;
   return "\e[2m$l\e[0m" if $l =~ /^\s+\(/;
   return $l;
@@ -292,7 +311,10 @@ sub show {
   my $out = defined $raw ? $raw : defined $gid ? gpaint($l) : paint($l);
   ($lastg, $lastneed) = ($gid, $need);
   count_below($gid, $need);
-  if ($tiny) { out("$out\n"); return }
+  if ($tiny) {
+    out("$out\n");
+    return;
+  }
   # Below the last line while there is room; a line too long for what is left scrolls the area as it wraps.
   if ($used < $H) {
     out("\e[" . ($used + 1) . ";1H$out");
@@ -448,7 +470,8 @@ sub png {
 # A PNG file of at most $limit bytes, as its base64, width and height; 0 for anything else.
 sub read_png {
   my ($png, $limit) = @_;
-  return 0 unless $png =~ /\.png$/ and -s $png and -s _ <= $limit and open(my $f, '<', $png);
+  my $small_png = ($png =~ /\.png$/ and -s $png and -s _ <= $limit);
+  return 0 unless $small_png and open(my $f, '<', $png);
   binmode $f;
   my $d = do { local $/; <$f> };
   close $f;
@@ -520,7 +543,10 @@ sub thumb_placed {
 sub pull {
   if (!$fh) {
     return unless -e $log;
-    open($fh, '<', $log) or do { undef $fh; return };
+    if (!open($fh, '<', $log)) {
+      undef $fh;
+      return;
+    }
     binmode($fh);
     $t0 = time unless defined $t0;
   }
@@ -543,7 +569,10 @@ sub take_lines {
   my @blk;
   while ($part =~ s/^([^\n]*)\n//) {
     my $ln = $1;
-    if ($ln =~ /^\xe2\x94\x83(?: |$)/) { push @blk, $ln; next }
+    if ($ln =~ /^\xe2\x94\x83(?: |$)/) {
+      push @blk, $ln;
+      next;
+    }
     end_block(\@blk);
     if ($ln =~ /^\x02/) { control($ln) }
     elsif ($ln =~ /^\x01(\S+) (.*)$/s) { group($1, $2) }
