@@ -614,9 +614,22 @@ const startPoller = ($: EngineInterface) => {
   }
 }
 
+// The agents whose log is being set up, by id: one is never set up twice at once.
+const tracking = new Map<string, Promise<Pane | undefined>>()
+
+// Sets an agent up to be followed; answers nothing to a second asker while that goes on.
+const track = ($: EngineInterface, input: Spawned): Promise<Pane | undefined> => {
+  const under = tracking.get(input.agentId)
+  if (under) return under.then(() => undefined)
+  const mine = setUp($, input).finally(() => tracking.delete(input.agentId))
+  tracking.set(input.agentId, mine)
+
+  return mine
+}
+
 // Starts the agent's log at its spawn, so nothing it does is lost whether or not a pane opens
 // for it. Nothing here calls the terminal.
-const track = async ($: EngineInterface, input: Spawned): Promise<Pane | undefined> => {
+const setUp = async ($: EngineInterface, input: Spawned): Promise<Pane | undefined> => {
   const sys = sysOf($)
   // A spawn after a session end is a new session in this module.
   ending = superseded
@@ -711,14 +724,18 @@ const queue = ($: EngineInterface, found: Promise<Pane | undefined>) => {
 
 // Follows a started agent: its log now, its pane in the queue's turn, in spawn order. Where the
 // log cannot be set up and `retry` is set, the agent is kept for its first tool call.
-const follow = async ($: EngineInterface, input: Spawned, retry: boolean) => {
+const follow = async ($: EngineInterface, input: Spawned, retry: boolean, asked = false) => {
   looked.add(input.agentId)
   // The place in the queue is taken now, in spawn order; the work behind it is detached.
   let tracked: (agent: Pane | undefined) => void = () => {}
   queue($, new Promise<Pane | undefined>(resolve => {
     tracked = resolve
   }))
-  await track($, input).then(tracked, () => {
+  await track($, input).then(agent => {
+    // Its pane takes the place of one the person asked for.
+    if (agent && asked) agent.asked = true
+    tracked(agent)
+  }, () => {
     tracked(undefined)
     if (retry && !ending) pending.set(input.agentId, input)
   })
@@ -759,6 +776,7 @@ const place = async ($: EngineInterface, agent: Pane): Promise<boolean> => {
   if (!settled) await within($, LIMIT.timeoutMs, run)
   if (result === 'wait' && held.get(agent.id) === agent) return true
   if (!settled) agent.notes.push('timed out after ' + OPEN_LIMIT_MS + ' ms')
+  if (!agent.pane && !agent.asked && off()) agent.notes.push('panes were turned off')
   // An opening the session's end cut short has nothing to explain.
   // One the person closed as soon as it opened has nothing to explain either.
   if (!agent.pane && !agent.gaveUp && !ending) await explain($, agent, 'no pane')
@@ -891,6 +909,11 @@ const openOnce = async (
   const env = await $.process.hookEnv().catch(() => ({}) as Record<string, string>)
   const script = env.CLAUDE_PLUGIN_ROOT ? env.CLAUDE_PLUGIN_ROOT + '/bin/pane.pl' : ''
   if (!live()) return {}
+  // A viewer counts from when it starts, which is wrong for a pane made late: it is told the
+  // agent's start where that is known, and to show no time for an agent that has ended.
+  const since = agent.status !== undefined ? '?' : agent.since
+  if (since !== undefined) await mark($, agent, STATUS, 'since ' + since)
+  if (!live()) return {}
   const pane = await agent.terminal.split(plan.place, 'agent:' + head(title, 40), ['/bin/sh', '-c', PANE_COMMAND, 'sh', script, agent.log, agent.inbox, agent.name])
   if (!pane) {
     agent.notes.push('the split opened no pane')
@@ -979,9 +1002,13 @@ const reopen = async ($: EngineInterface, info: AgentInfo): Promise<string> => {
   if ((await $.env.get('SUBAGENT_PANES')) === 'off') return ENV_OFF
   const title = titleOf(info)
   const answer = 'Opening a pane for ' + title + '.'
+  const teammate = info.teammateId !== undefined
+  // A subagent's start is the engine's to say; a teammate's is not that of the turn it is in.
+  const since = !teammate && info.startTime > 0 ? Math.floor(info.startTime / 1000) : '?'
   const agent = held.get(info.id)
   if (agent) {
     agent.asked = true
+    agent.since = since
     if (agent.status !== undefined) agent.kept = true
     // One that has not given up is in the queue, or waits for room, already.
     if (agent.gaveUp) {
@@ -992,7 +1019,18 @@ const reopen = async ($: EngineInterface, info: AgentInfo): Promise<string> => {
 
     return answer
   }
+  const none = 'There is no terminal to open a pane in.'
   if (reopening.has(info.id)) return answer
+  // Its spawn is still setting it up, with a pane to come: that one is the person's now.
+  const under = tracking.get(info.id)
+  if (under) {
+    const found = await under.catch(() => undefined)
+    if (!found) return none
+    found.asked = true
+    void save($)
+
+    return answer
+  }
   reopening.set(info.id, undefined)
   looked.add(info.id)
   let tracked: (found: Pane | undefined) => void = () => {}
@@ -1001,10 +1039,10 @@ const reopen = async ($: EngineInterface, info: AgentInfo): Promise<string> => {
   }))
   let pane: Pane | undefined
   try {
-    const teammate = info.teammateId !== undefined
     pane = await track($, { agentId: info.id, title, model: info.model ?? '', prompt: '', name: addressee(info.name) || addressee(info.type), spawnedAt: ++clockSeq, teammate })
-    if (!pane) return 'There is no terminal to open a pane in.'
+    if (!pane) return none
     pane.asked = true
+    pane.since = since
     const status = reopening.get(info.id) ?? (info.status === 'idle' && teammate ? 'idle' : ENDED[info.status])
     resting.delete(info.id)
     if (status) {
@@ -1097,7 +1135,7 @@ const claim = async ($: EngineInterface): Promise<StoredPane[]> => {
 const adopt = async ($: EngineInterface) => {
   // What /panes said, unless it has said something else since this copy started.
   const switched = within($, LIMIT.timeoutMs, $.state.get(IS_ON)).then(
-    got => void (wanted ??= got?.value),
+    got => void (wanted ??= got?.value ?? undefined),
     () => undefined,
   )
   const stored = (await claim($)).filter(one => !held.has(one.id))
@@ -1226,7 +1264,7 @@ export const register: Register = (on, options) => {
       const prompt = skillText(opening.get(agentId) ?? '')
       opening.delete(agentId)
       if (info) {
-        const input = { agentId, title: info.description || info.name || 'subagent', model: info.model ?? '', prompt, name: addressee(info.name) || addressee(info.type), spawnedAt: ++clockSeq }
+        const input = { agentId, title: info.description || info.name || 'subagent', model: info.model ?? '', prompt, name: addressee(info.name) || addressee(info.type), spawnedAt: ++clockSeq, teammate: info.teammateId !== undefined }
         await follow($, input, false)
       }
     }
@@ -1376,13 +1414,15 @@ export const register: Register = (on, options) => {
     const was = agentId ? resting.get(agentId) : undefined
     const woken = was?.spawn ?? (agentId ? pending.get(agentId) : undefined)
     if (agentId && woken) {
+      // A pane the person asked for is followed by another, panes off or not.
+      const asked = was?.asked === true || held.get(agentId)?.asked === true
       // Closing waits for the idle pane's last read, so `after` is where it stopped.
       if (held.get(agentId)?.status === 'idle') await closeAgent($, agentId)
-      // With panes off it stays at rest, to be followed at a later waking.
-      if (!off()) {
+      // With panes off any other stays at rest, to be followed at a later waking.
+      if (asked || !off()) {
         resting.delete(agentId)
         pending.delete(agentId)
-        await follow($, { ...woken, prompt: woke(e.text), spawnedAt: ++clockSeq, after: was?.after }, true)
+        await follow($, { ...woken, prompt: woke(e.text), spawnedAt: ++clockSeq, after: was?.after }, true, asked)
       }
     }
 
@@ -1441,7 +1481,11 @@ export const register: Register = (on, options) => {
     looked.clear()
     opening.clear()
     waiting.length = 0
+    // What /panes said was said for this session: a /clear starts another with the same state.
+    const unsaid = wanted === undefined ? undefined : within($, LIMIT.timeoutMs, $.state.set(IS_ON, null)).catch(() => undefined)
+    wanted = undefined
     await Promise.all([
+      unsaid,
       // No agent is left to keep.
       save($),
       unheard && within($, LIMIT.timeoutMs, unheard),
@@ -1450,7 +1494,6 @@ export const register: Register = (on, options) => {
         removeFiles($, pane, pane.pane && (pane.kept || (pane.status ?? 'stopped') !== 'failed') ? pane.terminal.close(pane.pane) : undefined),
       ),
     ]).catch(() => undefined)
-    wanted = undefined
     // Whether the engine starts the kept values over for the next session is its own affair.
     version = undefined
 

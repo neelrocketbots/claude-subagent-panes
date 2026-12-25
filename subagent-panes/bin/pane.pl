@@ -17,6 +17,7 @@ our ($C, $tiny, $H) = (80, 0, 20);
 
 # The status row: first seen, finished at, tokens, last drawn second, last status text.
 my ($t0, $tend, $tok, $tick, $last) = (undef, undef, 0, 0, '');
+our $untimed = 0;      # no true time to show: the pane was made late
 our $state = 'live';   # live | done | gone
 
 # For the status reports: the log's first line (the task), the subagent's name, and the last report and its state.
@@ -205,11 +206,13 @@ sub status {
 sub status_text {
   my ($over, $time) = @_;
   if ($over) {
-    my $verb = $state eq 'done' ? 'Done in ' : 'Stopped after ';
-    return $verb . $time . ($tok ? " \xc2\xb7 " . tokfmt($tok) . ' tokens' : '');
+    my @said = $untimed ? () : (($state eq 'done' ? 'Done in ' : 'Stopped after ') . $time);
+    push @said, tokfmt($tok) . ' tokens' if $tok;
+    return join(" \xc2\xb7 ", @said);
   }
-  my $tokens = $tok ? " \xc2\xb7 \xe2\x86\x93 " . tokfmt($tok) . ' tokens' : '';
-  "\xe2\x9c\xbb Working\xe2\x80\xa6 (" . $time . $tokens . ')';
+  my @said = $untimed ? () : ($time);
+  push @said, "\xe2\x86\x93 " . tokfmt($tok) . ' tokens' if $tok;
+  "\xe2\x9c\xbb Working\xe2\x80\xa6" . (@said ? ' (' . join(" \xc2\xb7 ", @said) . ')' : '');
 }
 
 # ---- footer and input ----
@@ -633,11 +636,15 @@ sub end_block {
   @$blk = ();
 }
 
-# A control line from the mod: the tokens so far, or where the subagent works.
+# A control line from the mod: the tokens so far, where the subagent works, or when it started.
 sub control {
   my ($ln) = @_;
   $tok = $1 if $ln =~ /^\x02tokens (\d+)\s*$/;
   set_where($1) if $ln =~ /^\x02where (.*?)\s*$/;
+  if ($ln =~ /^\x02since (\d+|\?)\s*$/) {
+    $untimed = $1 eq '?' ? 1 : 0;
+    $t0 = $1 unless $untimed;
+  }
 }
 
 sub set_where {

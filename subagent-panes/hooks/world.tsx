@@ -79,6 +79,8 @@ export const world = (
     // each log's footer as last sent (kept apart from the log, so the log reads as the pane's lines), and every one sent
     where: new Map<string, string>(),
     wheres: [] as string[],
+    // what each log's viewer was last told of when its agent started
+    since: new Map<string, string>(),
     // what git status answers: its output, or 'fail' for a folder that is no repository
     git: '' as string,
     // what each spawn's answer carries beside its model and id
@@ -89,7 +91,7 @@ export const world = (
     noList: false,
     // the slash commands registered, and what $.state holds of /panes on and off
     commands: [] as Array<Record<string, unknown>>,
-    isOn: undefined as undefined | boolean,
+    isOn: undefined as undefined | boolean | null,
     // what $.state holds under the mod's key, as a reload finds it, and what its reads and writes do
     state: { value: undefined as any, version: 0 },
     stateMode: 'ok' as 'ok' | 'throw' | 'hang',
@@ -287,7 +289,8 @@ export const world = (
       if (text.startsWith('\x02where ')) {
         seen.where.set(path, text.slice(7, -1))
         seen.wheres.push(text.slice(7, -1))
-      } else seen.logs.set(path, (seen.logs.get(path) ?? '') + text)
+      } else if (text.startsWith('\x02since ')) seen.since.set(path, text.slice(7, -1))
+      else seen.logs.set(path, (seen.logs.get(path) ?? '') + text)
     }
     const ok = (stdout = '') => ({ value: { exitCode: 0, stdout, stderr: '' } })
     if (argv[0] === 'git') return seen.git === 'fail' ? { value: { exitCode: 128, stdout: '', stderr: 'not a git repository' } } : ok(seen.git)

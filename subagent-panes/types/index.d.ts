@@ -27,6 +27,9 @@ export type StoredPane = {
   asked?: boolean
   // Reopened for a finished agent: no 20 s timer, and no slot for another. It closes by hand or with the session.
   kept?: boolean
+  // Set where /panes open gave the pane, which did not see the agent start: when it started, in
+  // seconds since the epoch, or '?' where the engine does not say.
+  since?: number | '?'
   log: string
   inbox: string
   // How many lines of the inbox were taken, blank ones included.
@@ -62,7 +65,8 @@ export type Kept = { copy: number; panes: StoredPane[] }
 
 declare module 'claude-code' {
   interface PluginState {
-    // isOn: what /panes on or off said over the panes option, absent until the command sets it.
-    'subagent-panes': { panes: Shaped<Kept>; isOn: boolean }
+    // isOn: what /panes on or off said over the panes option, absent until the command sets it and
+    // null once the session it was said in has ended.
+    'subagent-panes': { panes: Shaped<Kept>; isOn: boolean | null }
   }
 }

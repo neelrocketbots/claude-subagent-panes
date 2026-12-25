@@ -110,6 +110,8 @@ A teammate that already has a terminal pane of its own gets no second one.
 
 With panes off no new pane opens, and the open ones stay and close as they would. `/panes open` still opens the one it names. `SUBAGENT_PANES=off` wins over all of it.
 
+The time in a reopened pane is counted from when the subagent started. Where that is not known (a finished subagent, or a teammate) no time is shown.
+
 A reopened pane of a finished subagent shows its replies from its transcript and how it ended. It does not close by itself, and no new pane takes its place: close it yourself, or it closes with the session.
 
 ## Troubleshooting

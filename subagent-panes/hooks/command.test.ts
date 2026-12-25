@@ -39,7 +39,7 @@ test('the list says whether panes are on, then each subagent, then what else can
   const rows = [row(1, 'one', { pane: 'open' }), row(2, 'two', { pane: 'waiting' }), row(3, 'three', { status: 'stopped' }), row(4, 'four', { pane: 'own', status: 'idle' })]
 
   expect(listText(rows, true)).toBe(
-    ['Subagent panes are on.', '1. one (running, pane open)', '2. two (running, waiting for room)', '3. three (stopped, no pane)', '4. four (idle, its own terminal pane)', last].join('\n'),
+    ['Subagent panes are on.', '1. one (running, pane open)', '2. two (running, waiting for room)', '3. three (stopped, no pane)', '4. four (idle, its own terminal pane)', '', last].join('\n'),
   )
   expect(listText([], false)).toBe(['Subagent panes are off.', 'No subagents yet.', last].join('\n'))
 })

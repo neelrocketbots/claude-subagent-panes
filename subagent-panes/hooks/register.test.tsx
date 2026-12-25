@@ -3267,7 +3267,7 @@ test('/panes lists the subagents in start order, with each one\'s pane', async (
   ]
 
   expect(await panes($)).toBe(
-    'Subagent panes are on.\n1. one (running, pane open)\n2. mate (idle, its own terminal pane)\n3. late (stopped, no pane)\n/panes open <number or name> reopens one; /panes on or off.',
+    'Subagent panes are on.\n1. one (running, pane open)\n2. mate (idle, its own terminal pane)\n3. late (stopped, no pane)\n\n/panes open <number or name> reopens one; /panes on or off.',
   )
   expect(await panes($, 'open 1')).toBe('Its pane is already open.')
   expect(await panes($, 'open mate')).toBe('It has a terminal pane of its own.')
@@ -3467,4 +3467,168 @@ test('/panes open on an idle teammate gives it a fresh pane when a message wakes
   expect(closed(seen.runs, 'rex block close block:n1')).toBe(1)
   expect(splits(seen.runs).length).toBe(2)
   expect(seen.logs.get(LOG)).toContain('┃ again')
+})
+
+// Holds the writing of a1's log, so its agent stays half set up.
+const holdLog = (seen: ReturnType<typeof world>) => {
+  let release = () => {}
+  seen.writeGate = { path: LOG, wait: new Promise<void>(resolve => { release = resolve }) }
+
+  return () => release()
+}
+
+test('a teammate spawned with panes off and followed at its next call goes idle and closes', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await panes($, 'off')
+  seen.spawned = { teammateId: 'mate@team' }
+  await spawn($, 'mate')
+  await panes($, 'on')
+  listed(seen, { teammateId: 'mate@team' })
+  await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' })
+  await settle()
+  expect(splits(seen.runs).length).toBe(1)
+  await $.turn.complete({ agentId: 'a1', turnId: 't1', answer: 'done' } as never)
+  await settle()
+  expect(seen.logs.get(LOG)).toContain('✓ idle')
+  await clock.advance(20000)
+  await settle()
+
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(1)
+})
+
+test('what /panes said ends with the session: a /clear forgets it', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  await panes($, 'off')
+  await $.session.end({ reason: 'clear' } as never)
+
+  expect(seen.isOn).toBe(null)
+  await spawn($, 'one')
+  expect(splits(seen.runs).length).toBe(1)
+})
+
+test('a reload after that /clear finds panes on again', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  seen.isOn = null
+  reloaded(seen, kept())
+  await start($)
+  seen.spawned = { agentId: 'a2' }
+  await spawn($, 'two')
+
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(0)
+  expect(splits(seen.runs).length).toBe(1)
+})
+
+test('a running subagent opened again counts from its own start', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  listed(seen, { startTime: 1700000000500 })
+  await panes($, 'open 1')
+
+  expect(seen.since.get(LOG)).toBe('1700000000')
+})
+
+test('a finished subagent, or a teammate, opened again is given no time to show', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  listed(seen, { status: 'completed', startTime: 1700000000500 }, { teammateId: 'mate@team', startTime: 1700000000500 })
+  await panes($, 'open 1')
+  await panes($, 'open 2')
+
+  expect(seen.since.get(LOG)).toBe('?')
+  expect(seen.since.get(DIR + 'a2.log')).toBe('?')
+})
+
+test('a pane closed by hand and opened again counts from the subagent\'s start', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+  expect(seen.since.has(LOG)).toBe(false)
+  seen.closeByHand('block:n1')
+  await settle()
+  listed(seen, { startTime: 1700000000500 })
+  await panes($, 'open 1')
+
+  expect(seen.since.get(LOG)).toBe('1700000000')
+})
+
+test('/panes open while the spawn is still setting the subagent up gives it one pane', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  const release = holdLog(seen)
+  listed(seen, {})
+  const spawned = spawnOnly($, 'one')
+  await settle()
+  const answer = panes($, 'open 1')
+  await settle()
+  release()
+
+  expect(await answer).toBe('Opening a pane for one.')
+  await spawned
+  await settle()
+  expect(splits(seen.runs).length).toBe(1)
+  expect(seen.state.value.value.panes).toMatchObject([{ id: 'a1', asked: true }])
+})
+
+test('a report that comes while /panes open is setting the subagent up ends its log', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  const release = holdLog(seen)
+  listed(seen, {})
+  const answer = panes($, 'open 1')
+  await settle()
+  await report($, 'a1', 'completed')
+  release()
+  await answer
+  await settle()
+
+  expect(seen.logs.get(LOG)).toContain('✓ completed')
+  expect(seen.state.value.value.panes).toMatchObject([{ id: 'a1', status: 'completed', kept: true, told: true }])
+  expect(splits(seen.runs).length).toBe(1)
+})
+
+test('/panes open on a subagent that waits for room gives it one pane, when there is room', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX, FOUR)
+  for (const name of ['one', 'two', 'three', 'four', 'five']) await spawn($, name)
+  const made = splits(seen.runs).length
+  seen.agents = [{ id: 'a5', status: 'running', description: 'five', startTime: 1 }]
+
+  expect(await panes($)).toContain('1. five (running, waiting for room)')
+  expect(await panes($, 'open five')).toBe('Opening a pane for five.')
+  expect(splits(seen.runs).length).toBe(made)
+  seen.closeByHand('block:n1')
+  await settle()
+  expect(splits(seen.runs).length).toBe(made + 1)
+})
+
+test('/panes off while a pane is opening says so in why.txt', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  let release = () => {}
+  seen.layoutGate = new Promise<void>(resolve => { release = resolve })
+  await spawn($, 'one')
+  await panes($, 'off')
+  release()
+  await settle()
+
+  expect(splits(seen.runs)).toEqual([])
+  expect(seen.logs.get(DIR + 'why.txt')).toContain('no pane; panes were turned off')
+})
+
+test('a teammate woken with panes off gets a fresh pane for one the person asked for', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  await panes($, 'off')
+  listed(seen, { teammateId: 'mate@team', status: 'idle' })
+  await panes($, 'open 1')
+  await $.turn.start({ agentId: 'a1', turnId: 't2', text: 'again' } as never)
+  await settle()
+
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(1)
+  expect(splits(seen.runs).length).toBe(2)
+  expect(seen.logs.get(LOG)).toContain('┃ again')
+  expect(seen.state.value.value.panes).toMatchObject([{ id: 'a1', asked: true }])
 })

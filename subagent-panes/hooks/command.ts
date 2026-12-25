@@ -35,6 +35,7 @@ const PANE = { open: 'pane open', waiting: 'waiting for room', none: 'no pane', 
 export const listText = (rows: Row[], isOn: boolean) =>
   [
     'Subagent panes are ' + (isOn ? 'on' : 'off') + '.',
-    ...(rows.length ? rows.map(row => row.n + '. ' + row.title + ' (' + row.status + ', ' + PANE[row.pane] + ')') : ['No subagents yet.']),
+    // The answer is drawn as markdown: without the empty line the usage would be part of the last item.
+    ...(rows.length ? [...rows.map(row => row.n + '. ' + row.title + ' (' + row.status + ', ' + PANE[row.pane] + ')'), ''] : ['No subagents yet.']),
     USAGE,
   ].join('\n')

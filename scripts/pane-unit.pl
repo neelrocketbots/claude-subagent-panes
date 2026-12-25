@@ -8,7 +8,7 @@ use FindBin ();
 require "$FindBin::Bin/../subagent-panes/bin/pane.pl";
 
 # The viewer's state the tests set or read.
-our ($inbox, $C, $H, $tiny, $foot, $where, $state, $n, $buf, $imgn, %img, @seen, $task, $who);
+our ($inbox, $C, $H, $tiny, $foot, $where, $state, $untimed, $n, $buf, $imgn, %img, @seen, $task, $who);
 
 sub plain { my ($s) = @_; $s =~ s/\e\[[0-9;]*m//g; $s }
 sub slurp { open my $h, '<', $_[0] or return ''; local $/; <$h> }
@@ -158,6 +158,21 @@ subtest 'the lines that change the status' => sub {
     heed("\xe2\x9c\x97 failed");
     is(written(), '', 'the report under the finishing line changes nothing');
   }
+};
+
+subtest 'a pane made late shows the true time or none' => sub {
+  local $state = 'live';
+  is(status_text(0, '5s'), "\xe2\x9c\xbb Working\xe2\x80\xa6 (5s)");
+  control("\x02since ?");
+  is(status_text(0, '5s'), "\xe2\x9c\xbb Working\xe2\x80\xa6", 'no time while it runs');
+  $state = 'done';
+  is(status_text(1, '0s'), '', 'nor once it has ended');
+  control("\x02tokens 1500");
+  unlike(status_text(1, '0s'), qr/Done in|0s/, 'the tokens alone');
+  like(status_text(1, '0s'), qr/tokens$/);
+  control("\x02since 1000");
+  is($untimed, 0);
+  like(status_text(1, '35s'), qr/^Done in 35s/);
 };
 
 done_testing;
