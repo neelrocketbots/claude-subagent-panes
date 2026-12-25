@@ -1,5 +1,6 @@
 import type { EngineInterface, Register } from 'claude-code'
 
+import { lines, type Lines } from './stream'
 import { detect, type Sys, type Terminal } from './terminals'
 
 const CLOSE_AFTER_MS = 20000
@@ -35,7 +36,7 @@ type Pane = {
   // Counts spawns and reports in one order: a finished pane is a slot only for an agent spawned after its report.
   spawnedAt: number
   status?: Status
-  // The pane could not be opened: its files go when the agent reports.
+  // The pane could not be opened, or the person closed it: its files go when the agent reports.
   gaveUp?: boolean
   log: string
   inbox: string
@@ -457,7 +458,8 @@ const poll = async ($: EngineInterface) => {
   try {
     await tokens($, [...held.values()]).catch(() => undefined)
     for (const [agentId, pane] of [...held]) {
-      if (!pane.pane) continue
+      // A pane closed by hand may leave a message typed just before.
+      if (!pane.pane && !pane.gaveUp) continue
       // No inbox before anything is typed is the normal case: look first, so no read fails.
       if (!(await $.fs.exists(pane.inbox))) continue
       const text = await $.fs.read(pane.inbox).catch(() => undefined)
@@ -663,7 +665,8 @@ const place = async ($: EngineInterface, agent: Pane): Promise<boolean> => {
   if (result === 'wait' && held.get(agent.id) === agent) return true
   if (!settled) agent.notes.push('timed out after ' + OPEN_LIMIT_MS + ' ms')
   // An opening the session's end cut short has nothing to explain.
-  if (!agent.pane && !ending) await explain($, agent, 'no pane')
+  // One the person closed as soon as it opened has nothing to explain either.
+  if (!agent.pane && !agent.gaveUp && !ending) await explain($, agent, 'no pane')
   else if (agent.pane && agent.notes.length) await explain($, agent, 'opened')
   if (!agent.pane) giveUp($, agent)
 
@@ -689,7 +692,7 @@ const kick = ($: EngineInterface) => {
   placing = placing.then(() => serve($)).catch(() => undefined)
 }
 
-// The pane could not be opened: its log goes when the agent has reported (now, if it has).
+// The agent has no pane and gets none: its log goes when the agent has reported (now, if it has).
 const giveUp = ($: EngineInterface, agent: Pane) => {
   if (held.get(agent.id) !== agent) return
   agent.gaveUp = true
@@ -697,6 +700,42 @@ const giveUp = ($: EngineInterface, agent: Pane) => {
     held.delete(agent.id)
     void removeFiles($, agent)
   }
+}
+
+// The person closed that pane. An agent still running goes on being logged, with no other pane; one
+// that has finished is forgotten. A pane the mod closes is forgotten before its close is asked
+// for, so word of that finds nothing here.
+const paneGone = ($: EngineInterface, paneId: string) => {
+  const agent = [...held.values()].find(p => p.pane === paneId)
+  if (!agent) return
+  agent.timer?.cancel()
+  // Emptied for the work still to come too: a report being written must not set a timer for it.
+  agent.pane = undefined
+  giveUp($, agent)
+  kick($)
+}
+
+// The child that tells of closed panes, one for the session, while it runs.
+type Closings = { child?: Promise<Lines | undefined> }
+let closings: Closings | undefined
+
+// Starts that child where the terminal has one and none is running; when it dies, the next
+// opening starts another. Nothing waits for it.
+const heedClosings = ($: EngineInterface, { closings: source }: Terminal) => {
+  if (!source || closings) return
+  const mine: Closings = {}
+  closings = mine
+  mine.child = lines(
+    $,
+    source.argv,
+    line => {
+      const pane = source.closed(line)
+      if (pane) paneGone($, pane)
+    },
+    () => {
+      if (closings === mine) closings = undefined
+    },
+  )
 }
 
 // Closes the pane 20 s from now, unless the agent failed: a failed pane is left for the person.
@@ -732,6 +771,8 @@ const openOnce = async (
   const mine = [...held.values()].filter(p => p !== agent && p.pane && !gone.has(p.pane))
   const finished = mine.filter(p => p.doneAt !== undefined).sort((a, b) => (a.doneAt ?? 0) - (b.doneAt ?? 0))
   const slots = finished.filter(p => (p.doneAt ?? 0) < agent.spawnedAt)
+  // As they are now: a pane closed by hand while this looks and splits is emptied from its agent.
+  const agentPanes = new Set(mine.map(p => p.pane))
   const plan = await agent.terminal.place({
     slots: slots.map(p => p.pane as string),
     open: mine.filter(p => !slots.includes(p)).map(p => p.pane as string),
@@ -754,9 +795,7 @@ const openOnce = async (
   if (!pane) {
     agent.notes.push('the split opened no pane')
     // No answer from an agent pane: it may be gone; plan once more without it. The session's own pane is never an anchor to retry.
-    const agentAnchor = mine.some(p => p.pane === plan.place.anchor)
-
-    return agentAnchor && live() ? { retry: plan.place.anchor } : {}
+    return agentPanes.has(plan.place.anchor) && live() ? { retry: plan.place.anchor } : {}
   }
   if (!live()) {
     await agent.terminal.close(pane)
@@ -764,6 +803,7 @@ const openOnce = async (
     return {}
   }
   agent.pane = pane
+  heedClosings($, agent.terminal)
   const old = plan.reuse ? [...held.values()].find(p => p.pane === plan.reuse) : undefined
   if (old) {
     old.timer?.cancel()
@@ -1032,6 +1072,9 @@ export const register: Register = (on, options) => {
     poller = undefined
     // No opening starts from here; the one in flight is waited for (bounded), so none is left open untracked.
     ending = true
+    // Panes that close from here on do so with the session, not by hand.
+    const unheard = closings?.child?.then(child => child?.close())
+    closings = undefined
     await within($, LIMIT.timeoutMs, Promise.resolve(current).catch(() => undefined))
     const panes = [...held.values()]
     // Panes not yet opened are not opened: the queue finds nothing held, and nothing waits.
@@ -1052,6 +1095,7 @@ export const register: Register = (on, options) => {
         await removeFiles($, pane)
       }),
     ).catch(() => undefined)
+    if (unheard) await within($, LIMIT.timeoutMs, unheard)
 
     return next(e)
   })

@@ -1,215 +1,8 @@
 import { expect, mock, test } from 'claude-code/testing'
 
 import { whereText } from './register'
-
-type Mode = { undrawn?: boolean; hangOn?: string; noRoot?: boolean; cwd?: string; broken?: boolean; gone?: boolean; throws?: boolean | 'append'; hang?: boolean; sent?: unknown; tmuxPanes?: string }
-
-// A world beneath the mod: the environment, a Rex that keeps the window's layout, a tmux and
-// an iTerm2 that answer what the mod runs, the log files, the inboxes people typed into, and
-// every process run in order with the time limit it carried.
-const world = (
-  on: any,
-  env: Record<string, string>,
-  size = { columns: 200, rows: 50, cell_width_px: 8, cell_height_px: 16 },
-  mode: Mode = {},
-) => {
-  const seen = {
-    runs: [] as string[][],
-    limits: [] as Array<number | undefined>,
-    logs: new Map<string, string>(),
-    inboxes: new Map<string, string>(),
-    sent: [] as Array<{ to: unknown; text: string }>,
-    // what the subagent's transcript holds, oldest first
-    messages: [] as Array<Record<string, unknown>>,
-    asked: [] as unknown[],
-    answer: undefined as undefined | ((e: any) => unknown),
-    // anchors whose next split fails once (the pane is gone)
-    failAnchors: new Set<string>(),
-    // while set, reading the session's layout answers only once it settles
-    layoutGate: undefined as undefined | Promise<void>,
-    // while set, the size call answers only once it settles
-    sizeGate: undefined as undefined | Promise<void>,
-    // while set, a turn step ends only once it settles
-    stepGate: undefined as undefined | Promise<void>,
-    // while set, osascript answers only once it settles
-    gate: undefined as undefined | Promise<void>,
-    // while set, writing the log of this agent answers only once it settles
-    writeGate: undefined as undefined | { path: string; wait: Promise<void> },
-    down: false,
-    // while set, every process run is aborted, as the engine aborts a teammate's spawn's $.process.run
-    aborting: false,
-    // while set, each turn step reports this many output tokens
-    stepOutput: undefined as undefined | number,
-    // how many of the next Rex size calls are refused before they run
-    sizeRefusals: 0,
-    // each log's footer as last sent (kept apart from the log, so the log reads as the pane's lines), and every one sent
-    where: new Map<string, string>(),
-    wheres: [] as string[],
-    // what git status answers: its output, or 'fail' for a folder that is no repository
-    git: '' as string,
-    // the session's agents as $.agent.list() answers them
-    agents: [] as Array<Record<string, unknown>>,
-  }
-  let made = 0
-  let layout: any = { rect: [0, 0, 1, 1], block_id: 'block:me' }
-  const split = (node: any, block: string, dir: string, fresh: string): any => {
-    if (node.block_id === block) {
-      const [x, y, w, h] = node.rect
-      const before = { rect: dir === 'right' ? [x, y, w / 2, h] : [x, y, w, h / 2], block_id: block }
-      const after = { rect: dir === 'right' ? [x + w / 2, y, w / 2, h] : [x, y + h / 2, w, h / 2], block_id: fresh }
-
-      return { rect: node.rect, split: { before, after } }
-    }
-    if (!node.split) return node
-
-    return { rect: node.rect, split: { before: split(node.split.before, block, dir, fresh), after: split(node.split.after, block, dir, fresh) } }
-  }
-  const find = (node: any, block: string): any =>
-    node.block_id === block ? node.rect : node.split ? find(node.split.before, block) ?? find(node.split.after, block) : undefined
-  on('env.get', (_: unknown, e: any) => ({ value: e.name in env ? env[e.name] : undefined }))
-  on('session.id', () => ({ value: 's1' }))
-  on('session.cwd', () => ({ value: mode.cwd ?? '/work/proj' }))
-  on('process.hookEnv', () => ({ value: mode.noRoot ? {} : { CLAUDE_PLUGIN_ROOT: ROOT } }))
-  on('session.messages', (_: unknown, e: any) => {
-    seen.asked.push({ agentId: e.agentId, after: e.after, last: e.last })
-    const from = e.after ? seen.messages.findIndex(m => m.uuid === e.after) + 1 : 0
-
-    return { value: seen.messages.slice(from) }
-  })
-  on('turn.step', async function* (_: unknown, e: any) {
-    if (seen.stepGate) await seen.stepGate
-    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: seen.stepOutput === undefined ? null : { model: 'm', input_tokens: 9, output_tokens: seen.stepOutput } }
-  })
-  on('session.end', () => ({ sessionId: 's1' }))
-  on('fs.write', (_: unknown, e: any) => {
-    seen.logs.set(e.path, e.text)
-
-    const gate = seen.writeGate
-
-    return gate && gate.path === e.path ? gate.wait.then(() => ({ value: undefined })) : { value: undefined }
-  })
-  on('fs.exists', (_: unknown, e: any) => ({ value: seen.inboxes.has(e.path) }))
-  on('fs.read', (_: unknown, e: any) => {
-    if (!seen.inboxes.has(e.path)) throw new Error('ENOENT')
-
-    return { value: seen.inboxes.get(e.path) }
-  })
-  on('session.send', (_: unknown, e: any) => {
-    seen.sent.push({ to: e.to, text: e.text })
-
-    if (e.text === 'stall') return new Promise(() => undefined)
-    if (mode.sent === 'throw') throw new Error('gone')
-
-    return mode.sent ?? { isDelivered: true }
-  })
-  on('process.run', (_: unknown, e: any) => {
-    const argv: string[] = [...e.argv]
-    seen.runs.push(argv)
-    seen.limits.push(e.init?.timeoutMs)
-    if (seen.down) throw new Error('host down')
-    if (seen.aborting) throw new Error('subagent-panes: $.process.run(' + argv[0] + ') aborted')
-    if (mode.throws === true || (mode.throws === 'append' && argv[0] === '/bin/sh' && argv[1] === '-c' && argv[2]?.startsWith('cat'))) throw new Error('host down')
-    if (mode.hangOn && argv[0] === mode.hangOn) return new Promise(() => undefined)
-    // an append that never answers
-    if (mode.hang && argv[0] === '/bin/sh' && argv[2]?.startsWith('cat')) return new Promise(() => undefined)
-    if (argv[0] === '/bin/sh' && argv[2]?.includes('for f in *.log *.in')) {
-      const dir = String(argv[3])
-      const keep = argv.slice(5)
-      for (const path of [...seen.logs.keys()]) if (path.startsWith(dir + '/') && !keep.includes(path.slice(dir.length + 1))) seen.logs.delete(path)
-    }
-    if (argv[0] === '/bin/rm') for (const path of argv.slice(2)) seen.logs.delete(path)
-    if (argv[0] === '/bin/sh' && argv[2]?.startsWith('cat')) {
-      const path = String(argv.at(-1))
-      const text = String(e.init?.stdin ?? '')
-      if (text.startsWith('\x02where ')) {
-        seen.where.set(path, text.slice(7, -1))
-        seen.wheres.push(text.slice(7, -1))
-      } else seen.logs.set(path, (seen.logs.get(path) ?? '') + text)
-    }
-    const ok = (stdout = '') => ({ value: { exitCode: 0, stdout, stderr: '' } })
-    if (argv[0] === 'git') return seen.git === 'fail' ? { value: { exitCode: 128, stdout: '', stderr: 'not a git repository' } } : ok(seen.git)
-    if (argv[0] === 'tmux') {
-      if (mode.broken) return { value: { exitCode: 1, stdout: '', stderr: 'no server' } }
-
-      return ok(argv[1] === 'list-panes' ? (mode.tmuxPanes ?? '%1 200 50\n') : argv[1] === 'split-window' ? '%' + (2 + made++) + '\n' : '')
-    }
-    if (argv[0] === '/usr/bin/osascript') {
-      if (mode.broken) return { value: { exitCode: 1, stdout: '', stderr: 'not allowed' } }
-
-      const answer = ok(String(argv[2]).includes('split ') ? 'GUID-' + (2 + made++) + '\n' : '')
-
-      const anchor = /unique id of target is "([^"]*)"/.exec(String(argv[2]))?.[1] ?? ''
-      if (String(argv[2]).includes('split ') && seen.failAnchors.delete(anchor)) return { value: { exitCode: 1, stdout: '', stderr: 'no such session' } }
-
-      return seen.gate ? seen.gate.then(() => answer) : answer
-    }
-    if (argv[0] !== 'rex') return ok()
-    if (mode.broken || (mode.gone && argv[2] === 'close')) return { value: { exitCode: 1, stdout: '', stderr: 'no such block' } }
-    // an opening reads the session's view, and sizes the pane in the split itself
-    if (['block ls', 'window inspect', 'block move'].includes(argv[1] + ' ' + argv[2])) return { value: { exitCode: 1, stdout: '', stderr: 'not asked of Rex' } }
-    let out: unknown = null
-    // the session's own pane shrinks as the window is split
-    if (argv[1] === 'block' && argv[2] === 'call' && seen.sizeRefusals > 0) {
-      seen.sizeRefusals--
-      throw new Error('subagent-panes: $.process.run(rex) refused')
-    }
-    if (argv[1] === 'block' && argv[2] === 'call') {
-      const [, , w, h] = find(layout, 'block:me') as [number, number, number, number]
-      out = { ...size, columns: size.columns * w, rows: size.rows * h }
-      if (seen.sizeGate) return seen.sizeGate.then(() => ok(JSON.stringify(out)))
-    }
-    if (argv[1] === 'api') {
-      // the session has a second window, which does not draw the session's pane
-      const other = { window_id: 'window:other', layers: [{ layout: { rect: [0, 0, 1, 1], block_id: 'block:other' } }] }
-      out = { windows: mode.undrawn ? [other] : [other, { window_id: 'window:w', layers: [{ kind: 'tiled', layout }] }] }
-      if (seen.layoutGate) return seen.layoutGate.then(() => ok(JSON.stringify(out)))
-    }
-    if (argv[1] === 'split' && seen.failAnchors.delete(String(argv[3]))) return { value: { exitCode: 0, stdout: 'null', stderr: '' } }
-    if (argv[1] === 'split') {
-      const fresh = 'block:n' + ++made
-      // halves whatever --ratio says: the tests that read places are about which pane is split
-      layout = split(layout, String(argv[3]), String(argv[4]).replace('--split=', ''), fresh)
-      out = { block_ids: [fresh] }
-    }
-
-    return ok(JSON.stringify(out))
-  })
-  let agents = 0
-  on('agent.spawn', () => ({ model: 'claude-haiku-5-5', agentId: 'a' + ++agents }))
-  on('tool.call', async (_: unknown, e: any) => (await seen.answer?.(e)) ?? { result: {} })
-  on('agent.report', (_: unknown, e: any) => ({ text: e.text }))
-  on('turn.start', (_: unknown, e: any) => ({ turnId: e.turnId }))
-  on('agent.list', () => ({ value: seen.agents }))
-  on('turn.complete', (_: unknown, e: any) => ({ text: e.answer }))
-
-  return seen
-}
-
-const ROOT = '/plugins/sp'
-const HOME = { HOME: '/home/u' }
-const REX = { ...HOME, REX_BLOCK: 'block:me', PATH: '/usr/bin:/bin' }
-const TMUX = { ...HOME, TMUX: '/x/tmux-1/default,1,0', TMUX_PANE: '%1' }
-const ITERM = { ...HOME, TERM_PROGRAM: 'iTerm.app', ITERM_SESSION_ID: 'w0t0p0:GUID-1' }
-// Panes open detached, in the queue: a test lets that run out before it looks.
-const settle = async () => {
-  for (let i = 0; i < 25; i++) await new Promise(resolve => (globalThis as any).setTimeout(resolve, 0))
-}
-const spawnOnly = ($: any, description: string) => $.agent.spawn({ prompt: '', description } as never)
-const spawn = async ($: any, description: string) => {
-  const started = await spawnOnly($, description)
-  await settle()
-
-  return started
-}
-const report = ($: any, agentId: string, status: string, text = 'x') =>
-  $.agent.report({ agentId, subagentType: 'general-purpose', status, text } as never)
-const DIR = '/home/u/.cache/claude-subagent-panes/s1/'
-const LOG = DIR + 'a1.log'
-const INBOX = DIR + 'a1.in'
-const splits = (runs: string[][]) => runs.filter(argv => argv[0] === 'rex' && argv[1] === 'split').map(argv => argv[3] + ' ' + argv[4])
-// The files the agents left: why.txt, which outlives them on purpose, is not one.
-const agentFiles = (logs: Map<string, string>) => [...logs.keys()].filter(path => !path.endsWith('/why.txt'))
-const closed = (runs: string[][], argv0: string) => runs.filter(argv => argv.join(' ') === argv0).length
+import { detect } from './terminals'
+import { agentFiles, closed, closedLine, DIR, HOME, INBOX, ITERM, LOG, report, REX, ROOT, settle, spawn, spawnOnly, splits, TMUX, world } from './world'
 
 test('in Rex, a subagent gets a pane beside the session and its calls are logged there', { options: { detail: 'full' } }, async ($, on) => {
   const clock = mock.clock(on)
@@ -2348,4 +2141,235 @@ test('an image pasted in a pane is sent as its file, shown as its mark, and remo
   await clock.advance(20000)
   await settle()
   expect(seen.runs.filter(argv => argv[0] === '/bin/rm').at(-1)).toEqual(['/bin/rm', '-f', LOG, INBOX, png, jpg])
+})
+
+const EVENTS = ['rex', 'events', '-s', 'block:me', '--json']
+// How many times the files of a log were removed.
+const removals = (runs: string[][], log = LOG) => runs.filter(argv => argv[0] === '/bin/rm' && argv.includes(log)).length
+
+test('Rex, a running subagent whose pane is closed by hand gets no other, and its files go at its report', { options: { detail: 'full' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  const { runs, logs, closeByHand } = world(on, REX)
+  await spawn($, 'one')
+
+  closeByHand('block:n1')
+  await settle()
+  await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' })
+  await clock.advance(1000)
+  expect(splits(runs).length).toBe(1)
+  expect(logs.get(LOG)).toContain('⏺ Bash(ls)')
+  await report($, 'a1', 'completed')
+  await settle()
+
+  expect(agentFiles(logs)).toEqual([])
+  await clock.advance(20000)
+  expect(closed(runs, 'rex block close block:n1')).toBe(0)
+})
+
+test('Rex, a message typed just before the pane is closed by hand still reaches the subagent', async ($, on) => {
+  const clock = mock.clock(on)
+  const { sent, inboxes, closeByHand } = world(on, REX)
+  await spawn($, 'one')
+
+  inboxes.set(INBOX, 'stop there\n')
+  closeByHand('block:n1')
+  await settle()
+  await clock.advance(1000)
+
+  expect(sent.map(message => message.text)).toEqual(['stop there'])
+})
+
+test('Rex, closing a pane by hand lets a waiting opening in', async ($, on) => {
+  mock.clock(on)
+  const { runs, closeByHand } = world(on, REX, FOUR)
+  for (const name of ['one', 'two', 'three', 'four', 'five', 'six']) await spawn($, name)
+  const four = ['agent:one', 'agent:two', 'agent:three', 'agent:four']
+  expect(labels(runs)).toEqual(four)
+
+  closeByHand('block:n1')
+  await settle()
+
+  // room for one: the next still waits
+  expect(labels(runs)).toEqual([...four, 'agent:five'])
+})
+
+test('Rex, a failed pane closed by hand is forgotten with its files', async ($, on) => {
+  const clock = mock.clock(on)
+  const { runs, logs, closeByHand } = world(on, REX)
+  await spawn($, 'one')
+  await report($, 'a1', 'failed')
+  await clock.advance(0)
+  expect(logs.has(LOG)).toBe(true)
+
+  closeByHand('block:n1')
+  await settle()
+  expect(agentFiles(logs)).toEqual([])
+  await spawn($, 'two')
+
+  expect(splits(runs)).toEqual(['block:me --split=right', 'block:me --split=right'])
+})
+
+test('Rex, a pane closed by hand while its report is being written leaves no file, and is not closed again', async ($, on) => {
+  const clock = mock.clock(on)
+  const { runs, logs, closeByHand } = world(on, REX)
+  await spawn($, 'one')
+
+  const reporting = report($, 'a1', 'completed', 'All good.')
+  closeByHand('block:n1')
+  await reporting
+  await settle()
+  expect(agentFiles(logs)).toEqual([])
+  await clock.advance(20000)
+
+  expect(agentFiles(logs)).toEqual([])
+  expect(closed(runs, 'rex block close block:n1')).toBe(0)
+})
+
+test('Rex, an idle pane closed by hand as it is marked idle sets no timer for the pane the teammate is woken in', async ($, on) => {
+  const clock = mock.clock(on)
+  const { runs, closeByHand } = world(on, REX)
+  await teammate($)
+  await settle()
+
+  const ending = turnEnd($, 'a1')
+  closeByHand('block:n1')
+  await ending
+  await settle()
+  await wake($, 'a1', 'go on')
+  await settle()
+  expect(splits(runs).length).toBe(2)
+  await clock.advance(20000)
+
+  expect(closed(runs, 'rex block close block:n2')).toBe(0)
+})
+
+test('Rex, a finished pane closed by hand while an opening plans to take its place: the opening goes elsewhere', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+  await report($, 'a1', 'completed')
+  await clock.advance(0)
+  let release = () => {}
+  seen.layoutGate = new Promise<void>(resolve => { release = resolve })
+  await spawn($, 'two')
+
+  seen.failAnchors.add('block:n1')
+  seen.closeByHand('block:n1')
+  await settle()
+  seen.layoutGate = undefined
+  release()
+  await settle()
+
+  expect(splits(seen.runs)).toEqual(['block:me --split=right', 'block:n1 --split=right', 'block:me --split=right'])
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(0)
+  expect(agentFiles(seen.logs)).toEqual([DIR + 'a2.log'])
+})
+
+test('Rex, a running pane closed by hand while an opening plans to split it: the opening goes elsewhere', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+  let release = () => {}
+  seen.layoutGate = new Promise<void>(resolve => { release = resolve })
+  await spawn($, 'two')
+
+  seen.failAnchors.add('block:n1')
+  seen.closeByHand('block:n1')
+  await settle()
+  seen.layoutGate = undefined
+  release()
+  await settle()
+
+  expect(splits(seen.runs)).toEqual(['block:me --split=right', 'block:n1 --split=right', 'block:me --split=right'])
+})
+
+test('a pane the mod closes is not taken for one closed by hand', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  const { runs, logs, children } = seen
+  // Rex tells of a close before it answers it
+  let release = () => {}
+  const hold = () => { seen.closeGate = new Promise<void>(resolve => { release = resolve }) }
+  await spawn($, 'one')
+  await report($, 'a1', 'completed')
+  await clock.advance(0)
+  // the slot of the first is taken, then the second closes at its 20 s
+  hold()
+  await spawn($, 'two')
+  release()
+  await settle()
+  expect(removals(runs)).toBe(1)
+  expect(logs.has(DIR + 'a2.log')).toBe(true)
+  await report($, 'a2', 'completed')
+  await clock.advance(0)
+  hold()
+  await clock.advance(20000)
+  await settle()
+  release()
+  await settle()
+
+  expect(children.length).toBe(1)
+  expect(closed(runs, 'rex block close block:n1')).toBe(1)
+  expect(closed(runs, 'rex block close block:n2')).toBe(1)
+  expect(removals(runs, DIR + 'a2.log')).toBe(1)
+})
+
+test('the events child is started once, and again after it died', async ($, on) => {
+  mock.clock(on)
+  const { children } = world(on, REX)
+  await spawn($, 'one')
+  await spawn($, 'two')
+  expect(children.map(child => child.argv)).toEqual([EVENTS])
+
+  children[0]?.exit()
+  await settle()
+  expect(children.length).toBe(1)
+  await spawn($, 'three')
+
+  expect(children.map(child => child.argv)).toEqual([EVENTS, EVENTS])
+})
+
+test('an events child that cannot start costs no pane', async ($, on) => {
+  mock.clock(on)
+  const { runs, logs } = world(on, REX, undefined, { noOpen: true })
+  await spawn($, 'one')
+  await spawn($, 'two')
+
+  expect(splits(runs).length).toBe(2)
+  expect(logs.has(WHY)).toBe(false)
+})
+
+test('the session end closes the events child, and the next session starts its own', async ($, on) => {
+  mock.clock(on)
+  const { children } = world(on, REX)
+  await spawn($, 'one')
+
+  await $.session.end({ reason: 'clear' } as never)
+  await settle()
+  expect(children.map(child => child.open)).toEqual([false])
+  await spawn($, 'two')
+
+  expect(children.map(child => child.open)).toEqual([false, true])
+})
+
+test('tmux starts no events child', async ($, on) => {
+  mock.clock(on)
+  const { runs, children } = world(on, TMUX)
+  await spawn($, 'one')
+
+  expect(runs.some(argv => argv[1] === 'split-window')).toBe(true)
+  expect(children).toEqual([])
+})
+
+test('Rex, a closed block is read from its event line whatever the reason, and from no other line', () => {
+  const closings = detect({ REX_BLOCK: 'block:me' }, { run: async () => ({ exitCode: 0, stdout: '' }) })?.closings
+  expect(closings?.argv).toEqual(EVENTS)
+  for (const reason of ['request', 'exit', 'session']) expect(closings?.closed(closedLine('block:n1', reason))).toBe('block:n1')
+  const others = [
+    '', 'block_closed', '{"type":"block_closed"', 'null', '"block_closed"',
+    '{"type":"client_connected","payload":{}}',
+    '{"type":"session_event","payload":{"event":{"type":"block_event","payload":{"block_id":"block:n1","text":"block_closed"}}}}',
+    '{"type":"session_event","payload":{"event":{"type":"block_closed","payload":{}}}}',
+  ]
+  for (const line of others) expect(closings?.closed(line)).toBe(undefined)
 })

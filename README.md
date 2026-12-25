@@ -69,6 +69,7 @@ Typing needs `perl`; without it the pane only follows the log.
 | --- | --- |
 | `completed` or `stopped` | Closes 20 seconds later |
 | `failed` | Stays until you close it |
+| You close it | In Rex its room is used again at once; a subagent still running works on without a pane |
 | Teammate ends a turn | Shows `✓ idle`, closes 20 seconds later; a message that wakes it opens a fresh pane |
 | Session ends | The remaining panes close |
 

@@ -15,6 +15,9 @@ export type Terminal = {
   place: (req: PanesOpen) => Promise<PanesPlan | PanesFull | undefined>
   split: (place: PanesPlace, label: string, argv: string[]) => Promise<string | undefined>
   close: (pane: string) => Promise<void>
+  // How the terminal tells of panes that close, where it does: a command that prints a line for
+  // each event for as long as it runs, and the pane a line says has closed, if it says so.
+  closings?: { argv: string[]; closed: (line: string) => string | undefined }
 }
 
 type Pane = { id: string; width: number; height: number }
@@ -131,6 +134,20 @@ const ASSUMED_SIZE = { columns: 160, rows: 48, cell_width_px: 7, cell_height_px:
 const windowOf = (view: any, block: string) =>
   (view?.windows ?? []).find((w: any) => rectsOf(w).has(block))
 
+// The block an event line of Rex says has closed, whatever the reason: a person's close, its
+// program's exit. The stream carries much else, at times fast: only a line with the word is parsed.
+const closedBlock = (line: string): string | undefined => {
+  if (!line.includes('block_closed')) return undefined
+  try {
+    const event = JSON.parse(line)?.payload?.event
+    const block = event?.type === 'block_closed' ? event.payload?.block_id : undefined
+
+    return typeof block === 'string' ? block : undefined
+  } catch {
+    return undefined
+  }
+}
+
 // Each Rex command answers null when it fails or prints nothing; a failure is noted.
 const rex = (sys: Sys, session: string, viewerEnv: Record<string, string>): Terminal => {
   const call = async (...argv: string[]): Promise<any> => {
@@ -183,6 +200,7 @@ const rex = (sys: Sys, session: string, viewerEnv: Record<string, string>): Term
     close: async pane => {
       await call('block', 'close', pane)
     },
+    closings: { argv: ['rex', 'events', '-s', session, '--json'], closed: closedBlock },
   }
 }
 
