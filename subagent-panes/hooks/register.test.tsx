@@ -3716,3 +3716,180 @@ test('a folder that cannot be removed fails nothing at the end', async ($, on) =
   expect(runs.some(argv => argv[0] === '/bin/rmdir')).toBe(true)
   expect(closed(runs, 'rex block close block:n1')).toBe(1)
 })
+
+const TERMINALS = [
+  { name: 'tmux', env: TMUX, first: '%2', second: '%3' },
+  { name: 'iTerm2', env: ITERM, first: 'GUID-2', second: 'GUID-3' },
+  { name: 'Rex', env: REX, first: 'block:n1', second: 'block:n2' },
+]
+// The panes opened in whichever terminal it is.
+const openings = (runs: string[][]) =>
+  runs.filter(argv => argv[1] === 'split-window' || (argv[0] === 'rex' && argv[1] === 'split') || (argv[0] === '/usr/bin/osascript' && argv[2]?.includes('split '))).length
+
+for (const { name, env, first, second } of TERMINALS) {
+  for (const state of ['running', 'failed', 'kept']) {
+    test('/panes open brings back a pane closed with no word of it, in ' + name + ', its subagent ' + state, async ($, on) => {
+      const clock = mock.clock(on)
+      const seen = world(on, env)
+      listed(seen, { status: state === 'kept' ? 'completed' : state })
+      if (state === 'kept') await panes($, 'open 1')
+      else await spawn($, 'one')
+      if (state === 'failed') await report($, 'a1', 'failed')
+      await clock.advance(0)
+      await settle()
+      expect(seen.state.value.value.panes[0].pane).toBe(first)
+      seen.vanish(first)
+
+      expect(await panes($, 'open 1')).toBe('Opening a pane for one.')
+      await settle()
+      expect(openings(seen.runs)).toBe(2)
+      expect(seen.state.value.value.panes).toMatchObject([{ id: 'a1', pane: second }])
+      expect(seen.logs.has(LOG)).toBe(true)
+      expect(inboxOpen(seen.children.filter(child => inboxOf(child.argv)))).toEqual([false, true])
+      // the pane that came back is there
+      expect(await panes($, 'open 1')).toBe('Its pane is already open.')
+      expect(openings(seen.runs)).toBe(2)
+    })
+  }
+
+  for (const look of ['fail', 'hang', 'partial'] as const) {
+    test('/panes open makes no second pane where ' + name + ' does not say which are open: ' + look, async ($, on) => {
+      const clock = mock.clock(on)
+      const seen = world(on, env)
+      await spawn($, 'one')
+      listed(seen, {})
+      seen.look = look
+      const answer = panes($, 'open 1')
+      await settle()
+      await clock.advance(3000)
+
+      expect(await answer).toBe('Its pane is already open.')
+      expect(openings(seen.runs)).toBe(1)
+      expect(seen.state.value.value.panes).toMatchObject([{ id: 'a1', pane: first }])
+    })
+  }
+}
+
+test('/panes open on a pane that closes while the terminal is asked brings it back once', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+  listed(seen, {})
+  let release = () => {}
+  seen.layoutGate = new Promise<void>(resolve => { release = resolve })
+  const answers = [panes($, 'open 1'), panes($, 'open 1')]
+  await settle()
+  seen.closeByHand('block:n1')
+  seen.layoutGate = undefined
+  release()
+
+  expect(await Promise.all(answers)).toEqual(['Opening a pane for one.', 'Opening a pane for one.'])
+  await settle()
+  expect(splits(seen.runs).length).toBe(2)
+})
+
+test('/panes open on a finished pane in its 20 s keeps it, and no new pane takes its place', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+  await report($, 'a1', 'completed')
+  await clock.advance(10000)
+  listed(seen, { status: 'completed' })
+
+  expect(await panes($, 'open 1')).toBe('Its pane is already open.')
+  expect(seen.state.value.value.panes).toMatchObject([{ id: 'a1', asked: true, kept: true }])
+  await clock.advance(60000)
+  await spawn($, 'two')
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(0)
+  expect(splits(seen.runs).length).toBe(2)
+  await $.session.end({ reason: 'exit' } as never)
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(1)
+})
+
+test('a finished pane asked for does not close while the terminal is asked about it', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+  await report($, 'a1', 'completed')
+  await clock.advance(19000)
+  listed(seen, { status: 'completed' })
+  let release = () => {}
+  seen.layoutGate = new Promise<void>(resolve => { release = resolve })
+  const answer = panes($, 'open 1')
+  await settle()
+  await clock.advance(2000)
+  release()
+
+  expect(await answer).toBe('Its pane is already open.')
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(0)
+})
+
+test('a slot kept while a new pane is split from it is not closed for that pane', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+  await report($, 'a1', 'completed')
+  await clock.advance(0)
+  let release = () => {}
+  seen.splitGate = new Promise<void>(resolve => { release = resolve })
+  await spawn($, 'two')
+  expect(splits(seen.runs)[1]?.startsWith('block:n1 ')).toBe(true)
+  listed(seen, { status: 'completed' }, { description: 'two' })
+  await panes($, 'open 1')
+  release()
+  await settle()
+
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(0)
+  expect(seen.state.value.value.panes).toMatchObject([{ id: 'a1', kept: true }, { id: 'a2', pane: 'block:n2' }])
+})
+
+test('a failed pane open already is not one to close at the end because it was asked for', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+  await report($, 'a1', 'failed')
+  await settle()
+  listed(seen, { status: 'failed' })
+
+  expect(await panes($, 'open 1')).toBe('Its pane is already open.')
+  await $.session.end({ reason: 'exit' } as never)
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(0)
+})
+
+test('a subagent followed only after /panes on counts from its own start, a teammate from none', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await panes($, 'off')
+  await spawn($, 'one')
+  await spawn($, 'two')
+  listed(seen, { startTime: 1700000000500 }, { teammateId: 'mate@team', startTime: 1700000000500 })
+  await panes($, 'on')
+  for (const agentId of ['a1', 'a2']) await $.tool.call({ tool: 'Bash', command: 'ls', agentId })
+  await clock.advance(0)
+  await settle()
+
+  expect(splits(seen.runs).length).toBe(2)
+  expect(seen.since.get(LOG)).toBe('1700000000')
+  expect(seen.since.get(DIR + 'a2.log')).toBe('?')
+})
+
+test('a pane that waited for room counts from the spawn', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX, FOUR)
+  for (const name of ['one', 'two', 'three', 'four']) await spawn($, name)
+  const from = Math.floor(Date.now() / 1000)
+  await spawnOnly($, 'five')
+  const to = Math.floor(Date.now() / 1000)
+  await settle()
+  // the mod's own time is the machine's, which no test sets
+  await new Promise(resolve => (globalThis as any).setTimeout(resolve, 2100))
+  await report($, 'a3', 'completed')
+  await clock.advance(0)
+  await settle()
+
+  expect(splits(seen.runs).length).toBe(5)
+  const since = Number(seen.since.get(DIR + 'a5.log'))
+  expect(since >= from && since <= to).toBe(true)
+  // one that opened at once is left to count for itself
+  expect(seen.since.has(LOG)).toBe(false)
+})

@@ -244,6 +244,8 @@ const STEP_WAIT_MS = 1500
 const HOLD_MS = 2000
 let poller: { cancel: () => void } | undefined
 let clockSeq = 0
+// The time as the viewer counts it, in seconds.
+const now = () => Math.floor(Date.now() / 1000)
 
 const sysOf = ($: EngineInterface): Sys => ({
   run: (argv, stdin) => $.process.run(argv, stdin === undefined ? LIMIT : { stdin, ...LIMIT }),
@@ -367,6 +369,7 @@ const native = ($: EngineInterface): Terminal => ({
     await within($, LIMIT.timeoutMs, $.ui.close({ id })).catch(() => undefined)
     await forget($, id)
   },
+  list: async () => (await $.ui.panes()).map(pane => pane.id),
 })
 
 const append = async ($: EngineInterface, agentId: string, text: string, tail = '') => {
@@ -801,8 +804,9 @@ const queue = ($: EngineInterface, found: Promise<Pane | undefined>) => {
 }
 
 // Follows a started agent: its log now, its pane in the queue's turn, in spawn order. Where the
-// log cannot be set up and `retry` is set, the agent is kept for its first tool call.
-const follow = async ($: EngineInterface, input: Spawned, retry: boolean, asked = false) => {
+// log cannot be set up and `retry` is set, the agent is kept for its first tool call. `known` is
+// what its pane is told from the first: that the person asked for one, when the agent started.
+const follow = async ($: EngineInterface, input: Spawned, retry: boolean, known: Pick<Pane, 'asked' | 'since'> = {}) => {
   looked.add(input.agentId)
   // The place in the queue is taken now, in spawn order; the work behind it is detached.
   let tracked: (agent: Pane | undefined) => void = () => {}
@@ -810,8 +814,7 @@ const follow = async ($: EngineInterface, input: Spawned, retry: boolean, asked 
     tracked = resolve
   }))
   await track($, input).then(agent => {
-    // Its pane takes the place of one the person asked for.
-    if (agent && asked) agent.asked = true
+    if (agent) Object.assign(agent, known)
     tracked(agent)
   }, () => {
     tracked(undefined)
@@ -852,7 +855,15 @@ const place = async ($: EngineInterface, agent: Pane): Promise<boolean> => {
   ctl.over = true
   // Given up: its outstanding terminal call is waited for (it is bounded) before the next opening starts.
   if (!settled) await within($, LIMIT.timeoutMs, run)
-  if (result === 'wait' && held.get(agent.id) === agent) return true
+  if (result === 'wait' && held.get(agent.id) === agent) {
+    // Its viewer will start long after the agent did.
+    if (agent.since === undefined) {
+      agent.since = agent.spawn.startedAt ?? '?'
+      void save($)
+    }
+
+    return true
+  }
   if (!settled) agent.notes.push('timed out after ' + OPEN_LIMIT_MS + ' ms')
   if (!agent.pane && !agent.asked && off()) agent.notes.push('panes were turned off')
   // An opening the session's end cut short has nothing to explain.
@@ -895,16 +906,25 @@ const giveUp = ($: EngineInterface, agent: Pane) => {
 
 // The person closed that pane. An agent still running goes on being logged, with no other pane; one
 // that has finished is forgotten. A pane the mod closes is forgotten before its close is asked
-// for, so word of that finds nothing here.
-const paneGone = ($: EngineInterface, paneId: string) => {
+// for, so word of that finds nothing here. Answers once what was typed last has been handed on.
+const paneGone = async ($: EngineInterface, paneId: string) => {
   const agent = [...held.values()].find(p => p.pane === paneId)
   if (!agent) return
   agent.timer?.cancel()
   // Emptied for the work still to come too: a report being written must not set a timer for it.
   agent.pane = undefined
-  if (agent.status === undefined && !agent.terminal.drawn) void hearLast($, agent).catch(() => undefined)
+  const heard = agent.status === undefined && !agent.terminal.drawn ? hearLast($, agent).catch(() => undefined) : undefined
   giveUp($, agent)
   kick($)
+  await heard
+}
+
+// Whether the terminal says that pane is no longer open: only Rex tells of a close by itself, and
+// not over a reload. One that fails to answer, or in time, has not said so.
+const isGone = async ($: EngineInterface, agent: Pane, paneId: string) => {
+  const open = await within($, LIMIT.timeoutMs, agent.terminal.list().catch(() => undefined))
+
+  return open !== undefined && !open.includes(paneId)
 }
 
 // The child that tells of closed panes, one for the session, while it runs.
@@ -922,7 +942,7 @@ const heedClosings = ($: EngineInterface, { closings: source }: Terminal) => {
     source.argv,
     line => {
       const pane = source.closed(line)
-      if (pane) paneGone($, pane)
+      if (pane) void paneGone($, pane)
     },
     () => {
       if (closings === mine) closings = undefined
@@ -1014,7 +1034,8 @@ const openOnce = async (
 
     return {}
   }
-  const old = plan.reuse ? [...held.values()].find(p => p.pane === plan.reuse) : undefined
+  // Not one the person has asked to keep since the place was planned.
+  const old = plan.reuse ? [...held.values()].find(p => p.pane === plan.reuse && !p.kept) : undefined
   if (old) {
     old.timer?.cancel()
     held.delete(old.id)
@@ -1071,6 +1092,10 @@ const ENDED: Partial<Record<AgentStatus, Status>> = { completed: 'completed', fa
 
 const titleOf = (info: AgentInfo) => oneLine(info.description || info.name || 'subagent')
 
+// When an agent started, for a pane that did not see it: a subagent's start is the engine's to
+// say; a teammate's is not that of the turn it is in.
+const sinceOf = (info: AgentInfo) => (info.teammateId === undefined && info.startTime > 0 ? Math.floor(info.startTime / 1000) : '?')
+
 // The ids /panes open is following afresh, each with how it has reported meanwhile.
 const reopening = new Map<string, Status | undefined>()
 const ENV_OFF = 'SUBAGENT_PANES=off in the environment keeps subagent panes off.'
@@ -1082,8 +1107,7 @@ const reopen = async ($: EngineInterface, info: AgentInfo): Promise<string> => {
   const title = titleOf(info)
   const answer = 'Opening a pane for ' + title + '.'
   const teammate = info.teammateId !== undefined
-  // A subagent's start is the engine's to say; a teammate's is not that of the turn it is in.
-  const since = !teammate && info.startTime > 0 ? Math.floor(info.startTime / 1000) : '?'
+  const since = sinceOf(info)
   const agent = held.get(info.id)
   if (agent) {
     agent.asked = true
@@ -1188,10 +1212,23 @@ const command = async ($: EngineInterface, args: string): Promise<string> => {
   const row = pick(rows, asked.which)
   if (row === 'none') return 'No subagent matches "' + asked.which + '".'
   if (row === 'several') return '"' + asked.which + '" matches several subagents: use the number.'
-  if (row.pane === 'open') {
-    const agent = held.get(row.id)
+  const agent = held.get(row.id)
+  const pane = agent?.pane
+  if (agent && pane) {
+    // One in its 20 s is to stay, which cannot wait for the terminal's answer. A failed one stays anyway.
+    if (agent.status !== undefined && agent.status !== 'failed' && !agent.kept) {
+      agent.asked = true
+      agent.kept = true
+      agent.timer?.cancel()
+      void save($)
+    }
+    if (await isGone($, agent, pane)) await within($, LIMIT.timeoutMs, paneGone($, pane))
+  }
+  // As it is now: the pane may have closed, or another opened, while the terminal was asked.
+  const shown = held.get(row.id)
+  if (shown?.pane) {
     // One Claude Code draws may be waiting undrawn on a narrow terminal: opened again, as asked for, it is drawn.
-    if (agent?.pane && agent.terminal.drawn) await within($, LIMIT.timeoutMs, $.ui.open({ id: agent.pane, title: agent.title })).catch(() => undefined)
+    if (shown.terminal.drawn) await within($, LIMIT.timeoutMs, $.ui.open({ id: shown.pane, title: shown.title })).catch(() => undefined)
 
     return 'Its pane is already open.'
   }
@@ -1337,7 +1374,7 @@ export const register: Register = (on, options) => {
       if (hasOwnPane(started)) return started
       // The moment of the spawn is taken now, before any wait: a report that comes while this
       // agent's log is being set up must not make that agent's pane a slot for it.
-      const input = { agentId: started.agentId, title: e.description || 'subagent', model: started.model, prompt: e.prompt, name: addressee(e.name) || addressee(e.subagentType), spawnedAt: ++clockSeq, teammate: e.isTeammate === true }
+      const input = { agentId: started.agentId, title: e.description || 'subagent', model: started.model, prompt: e.prompt, name: addressee(e.name) || addressee(e.subagentType), spawnedAt: ++clockSeq, startedAt: now(), teammate: e.isTeammate === true }
       await follow($, input, true)
     }
 
@@ -1362,7 +1399,8 @@ export const register: Register = (on, options) => {
       opening.delete(agentId)
       if (info) {
         const input = { agentId, title: info.description || info.name || 'subagent', model: info.model ?? '', prompt, name: addressee(info.name) || addressee(info.type), spawnedAt: ++clockSeq, teammate: info.teammateId !== undefined }
-        await follow($, input, false)
+        // Its first call here may come long after its start: with panes turned on again, it ran before.
+        await follow($, input, false, { since: sinceOf(info) })
       }
     }
     const tool = String(e.tool)
@@ -1519,7 +1557,7 @@ export const register: Register = (on, options) => {
       if (asked || !off()) {
         resting.delete(agentId)
         pending.delete(agentId)
-        await follow($, { ...woken, prompt: woke(e.text), spawnedAt: ++clockSeq, after: was?.after }, true, asked)
+        await follow($, { ...woken, prompt: woke(e.text), spawnedAt: ++clockSeq, startedAt: now(), after: was?.after }, true, asked ? { asked } : {})
       }
     }
 
@@ -1558,7 +1596,7 @@ export const register: Register = (on, options) => {
     if (closedByPerson(e)) {
       await caughtUp($)
       if (drawn.has(e.id)) {
-        paneGone($, e.id)
+        void paneGone($, e.id)
         await forget($, e.id)
       }
     }

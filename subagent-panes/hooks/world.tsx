@@ -65,6 +65,8 @@ export const world = (
     sizeGate: undefined as undefined | Promise<void>,
     // while set, a turn step ends only once it settles
     stepGate: undefined as undefined | Promise<void>,
+    // while set, a split in Rex answers only once it settles
+    splitGate: undefined as undefined | Promise<void>,
     // while set, a Rex pane's close answers only once it settles
     closeGate: undefined as undefined | Promise<void>,
     // while set, osascript answers only once it settles
@@ -112,6 +114,11 @@ export const world = (
     order: [] as string[],
     // every child held open so far, in the order they were started
     children: [] as Child[],
+    // the panes open in tmux and in iTerm2, and those Claude Code draws
+    shells: new Set<string>(),
+    framed: new Set<string>(),
+    // how the terminal answers when it is asked which panes are open: 'partial' leaves out the session's own
+    look: 'ok' as 'ok' | 'fail' | 'hang' | 'partial',
     // inboxes removed with their child still following them
     unheeded: [] as string[],
     // the person enters a line in the pane of that inbox, which its child prints at once
@@ -124,6 +131,18 @@ export const world = (
       layout = without(layout, block)
       tellClosed(block)
     },
+    // the person closes a pane and nothing tells the mod
+    vanish: (pane: string) => {
+      layout = without(layout, pane)
+      seen.shells.delete(pane)
+      seen.framed.delete(pane)
+    },
+  }
+  const looked = (session: string, answer: () => string) => {
+    if (seen.look === 'hang') return new Promise(() => undefined)
+    if (seen.look === 'fail') return { value: { exitCode: 1, stdout: '', stderr: 'no answer' } }
+
+    return { value: { exitCode: 0, stdout: answer().split('\n').filter(row => seen.look !== 'partial' || row !== session).join('\n'), stderr: '' } }
   }
   const following = (inbox: string) => seen.children.filter(child => child.open && inboxOf(child.argv) === inbox)
   let made = 0
@@ -247,13 +266,21 @@ export const world = (
   on('ui.open', (_: unknown, e: any) => {
     if (mode.refused) throw new Error('that pane is held')
     seen.opened.push({ id: e.id, title: e.title, focus: e.focus })
+    seen.framed.add(e.id)
 
     return { value: mode.narrow ? { isPlaced: false, reason: 'under 144 columns' } : { isPlaced: true } }
   })
   on('ui.close', (_: unknown, e: any) => {
     seen.shut.push(e.id)
+    seen.framed.delete(e.id)
 
     return { value: undefined }
+  })
+  on('ui.panes', () => {
+    if (seen.look === 'hang') return new Promise(() => undefined)
+    if (seen.look === 'fail') throw new Error('no answer')
+
+    return { value: [...seen.framed].map(id => ({ id, title: id, isShown: true, isFocused: false, isPlaced: !mode.narrow })) }
   })
   on('session.send', (_: unknown, e: any) => {
     seen.sent.push({ to: e.to, text: e.text })
@@ -340,15 +367,26 @@ export const world = (
     if (argv[0] === 'git') return seen.git === 'fail' ? { value: { exitCode: 128, stdout: '', stderr: 'not a git repository' } } : ok(seen.git)
     if (argv[0] === 'tmux') {
       if (mode.broken) return { value: { exitCode: 1, stdout: '', stderr: 'no server' } }
+      if (argv[1] === 'list-panes' && argv[2] === '-a') return looked('%1', () => ['%1', ...seen.shells].join('\n') + '\n')
+      if (argv[1] === 'kill-pane') seen.shells.delete(String(argv[3]))
+      if (argv[1] === 'split-window') {
+        const fresh = '%' + (2 + made++)
+        seen.shells.add(fresh)
 
-      return ok(argv[1] === 'list-panes' ? (mode.tmuxPanes ?? '%1 200 50\n') : argv[1] === 'split-window' ? '%' + (2 + made++) + '\n' : '')
+        return ok(fresh + '\n')
+      }
+
+      return ok(argv[1] === 'list-panes' ? (mode.tmuxPanes ?? '%1 200 50\n') : '')
     }
     if (argv[0] === '/usr/bin/osascript') {
       if (mode.broken) return { value: { exitCode: 1, stdout: '', stderr: 'not allowed' } }
 
+      if (String(argv[2]).includes('return found')) return looked('GUID-1', () => ['GUID-1', ...seen.shells].join('\n') + '\n')
       const answer = ok(String(argv[2]).includes('split ') ? 'GUID-' + (2 + made++) + '\n' : '')
 
       const anchor = /unique id of target is "([^"]*)"/.exec(String(argv[2]))?.[1] ?? ''
+      if (String(argv[2]).includes('close target')) seen.shells.delete(anchor)
+      else seen.shells.add('GUID-' + (1 + made))
       if (String(argv[2]).includes('split ') && seen.failAnchors.delete(anchor)) return { value: { exitCode: 1, stdout: '', stderr: 'no such session' } }
 
       return seen.gate ? seen.gate.then(() => answer) : answer
@@ -385,6 +423,9 @@ export const world = (
       // the session has a second window, which does not draw the session's pane
       const other = { window_id: 'window:other', layers: [{ layout: { rect: [0, 0, 1, 1], block_id: 'block:other' } }] }
       const layers = [{ kind: 'tiled', layout }, ...floats.map(float => ({ kind: 'floating', layout: float }))]
+      if (seen.look === 'hang') return new Promise(() => undefined)
+      if (seen.look === 'fail') return { value: { exitCode: 1, stdout: '', stderr: 'no answer' } }
+      if (seen.look === 'partial') return ok(JSON.stringify({ windows: [other] }))
       out = { windows: mode.undrawn ? [other] : [other, { window_id: 'window:w', layers }, ...tabs] }
       if (seen.layoutGate) return seen.layoutGate.then(() => ok(JSON.stringify(out)))
     }
@@ -401,6 +442,7 @@ export const world = (
       layout = split(layout, String(argv[3]), dir, fresh)
       floats.forEach((float, i) => (floats[i] = split(float, String(argv[3]), dir, fresh)))
       out = { block_ids: [fresh] }
+      if (seen.splitGate) return seen.splitGate.then(() => ok(JSON.stringify({ block_ids: [fresh] })))
     }
 
     return ok(JSON.stringify(out))

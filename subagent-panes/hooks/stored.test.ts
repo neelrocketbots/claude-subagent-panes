@@ -3,7 +3,7 @@ import { expect, test } from 'claude-code/testing'
 import type { StoredPane } from '../types'
 import { fromStored, toStored } from './stored'
 
-const terminal = { place: async () => undefined, split: async () => undefined, close: async () => {} }
+const terminal = { place: async () => undefined, split: async () => undefined, close: async () => {}, list: async () => undefined }
 const full: StoredPane = {
   id: 'a1', title: 'one', pane: 'block:n1', spawnedAt: 3, status: 'idle', gaveUp: true, told: true, log: '/d/a1.log', inbox: '/d/a1.in', handled: 2,
   root: '/work/proj', home: '/home/u', after: 'u7', lastText: 'done', doneAt: 4, groups: 5, tokens: 6, out: 7, name: 'probe',

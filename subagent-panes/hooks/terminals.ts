@@ -22,6 +22,9 @@ export type Terminal = {
   place: (req: PanesOpen) => Promise<PanesPlan | PanesFull | undefined>
   split: (place: PanesPlace, label: string, argv: string[], agent: Followed) => Promise<string | undefined>
   close: (pane: string) => Promise<void>
+  // The ids of the panes open now, or nothing where the terminal does not say: a pane is never
+  // taken for closed because a call failed.
+  list: () => Promise<string[] | undefined>
   // How the terminal tells of panes that close, where it does: a command that prints a line for
   // each event for as long as it runs, and the pane a line says has closed, if it says so.
   closings?: { argv: string[]; closed: (line: string) => string | undefined }
@@ -30,6 +33,9 @@ export type Terminal = {
 }
 
 type Pane = { id: string; width: number; height: number }
+
+// A list of open panes that lacks the session's own, which is always open, is not to be believed.
+const whole = (ids: string[], session: string) => (ids.includes(session) ? ids : undefined)
 
 const parse = (stdout: string): Pane[] =>
   stdout
@@ -69,6 +75,16 @@ const tmux = (sys: Sys, session: string): Terminal => ({
   close: async pane => {
     await sys.run(['tmux', 'kill-pane', '-t', pane]).catch(() => undefined)
   },
+  // Of every window: the person may have moved a pane to another.
+  list: async () => {
+    try {
+      const listed = await sys.run(['tmux', 'list-panes', '-a', '-F', '#{pane_id}'])
+
+      return listed.exitCode === 0 ? whole(listed.stdout.trim().split('\n'), session) : undefined
+    } catch {
+      return undefined
+    }
+  },
 })
 
 // A word for sh: single-quoted, so nothing in it is read by the shell.
@@ -92,6 +108,21 @@ const inSession = (id: string, body: string) =>
     '  end repeat',
     'end tell',
   ].join('\n')
+
+// Prints the unique id of every session, one a line.
+const EVERY_SESSION = [
+  'set found to ""',
+  'tell application "iTerm2"',
+  '  repeat with w in windows',
+  '    repeat with t in tabs of w',
+  '      repeat with target in sessions of t',
+  '        set found to found & (unique id of target) & linefeed',
+  '      end repeat',
+  '    end repeat',
+  '  end repeat',
+  'end tell',
+  'return found',
+].join('\n')
 
 // The session id is what follows the colon in ITERM_SESSION_ID (w0t0p0:GUID).
 const guid = (session: string) => session.slice(session.indexOf(':') + 1)
@@ -134,6 +165,15 @@ const iterm = (sys: Sys, session: string): Terminal => ({
   },
   close: async pane => {
     await sys.run(['/usr/bin/osascript', '-e', inSession(pane, '          close target\n          return')]).catch(() => undefined)
+  },
+  list: async () => {
+    try {
+      const listed = await sys.run(['/usr/bin/osascript', '-e', EVERY_SESSION])
+
+      return listed.exitCode === 0 ? whole(listed.stdout.trim().split('\n'), guid(session)) : undefined
+    } catch {
+      return undefined
+    }
   },
 })
 
@@ -227,6 +267,11 @@ const rex = (sys: Sys, session: string, viewerEnv: Record<string, string>, layou
     },
     close: async pane => {
       await call('block', 'close', pane)
+    },
+    list: async () => {
+      const view = await call('api', 'call', '-s', session, 'session.view')
+
+      return whole((view?.windows ?? []).flatMap((w: any) => [...rectsOf(w).keys()]), session)
     },
     closings: { argv: ['rex', 'events', '-s', session, '--json'], closed: closedBlock },
   }

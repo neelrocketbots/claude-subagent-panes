@@ -18,7 +18,7 @@ claude plugin install subagent-panes@claude-subagent-panes
 
 Works in tmux, iTerm2 and Rex; nested, the innermost wins. Anywhere else Claude Code draws each pane itself:
 
-- It shows the same log, coloured as in a terminal pane, with the tokens and the directory under it. It has no run time and no input line: typing to a subagent needs a terminal pane.
+- It shows the same log in simpler colours, with the tokens and the directory under it. It has no run time and no input line: typing to a subagent needs a terminal pane.
 - Claude Code places a pane nobody asked for only from 144 columns (110 once you have asked for that subagent's pane). On a narrower terminal it waits, undrawn, until the terminal widens or `/panes open` names it, which draws it at any width.
 - Closing one with its close mark or key works as closing a terminal pane does.
 - [Layout](#layout) does not apply, and no pane waits for room.
@@ -86,7 +86,7 @@ Typing needs a terminal pane and `perl`; without `perl` the pane only follows th
 | --- | --- |
 | `completed` or `stopped` | Closes 20 seconds later |
 | `failed` | Stays until you close it |
-| You close it | In Rex its room is used again at once; a subagent still running works on without a pane |
+| You close it | In Rex its room is used again at once; a subagent still running works on without a pane. `/panes open` brings it back |
 | Teammate ends a turn | Shows `✓ idle`, closes 20 seconds later; a message that wakes it opens a fresh pane |
 | Session ends | The remaining panes close; a failed one stays in a terminal |
 
@@ -116,9 +116,9 @@ A teammate that already has a terminal pane of its own gets no second one.
 
 With panes off no new pane opens, and the open ones stay and close as they would. `/panes open` still opens the one it names. It also draws a pane of Claude Code's that is waiting for a wider terminal. `SUBAGENT_PANES=off` wins over all of it.
 
-The time in a reopened pane is counted from when the subagent started. Where that is not known (a finished subagent, or a teammate) no time is shown.
+The time in a reopened pane, or in one that opens late, is counted from when the subagent started. Where that is not known (a finished subagent, or a teammate) no time is shown.
 
-A reopened pane of a finished subagent shows its replies from its transcript and how it ended. It does not close by itself, and no new pane takes its place: close it yourself, or it closes with the session.
+A reopened pane of a finished subagent shows its replies from its transcript and how it ended. It does not close by itself, and no new pane takes its place: close it yourself, or it closes with the session. `/panes open` on a finished subagent whose pane is still open keeps that pane in the same way.
 
 ## Troubleshooting
 

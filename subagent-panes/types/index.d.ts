@@ -4,7 +4,7 @@
 export type Status = 'completed' | 'failed' | 'stopped' | 'idle'
 
 // What an agent is followed from.
-export type Spawned = { agentId: string; title: string; model: string; prompt: string; name: string; spawnedAt: number; teammate?: boolean; after?: string }
+export type Spawned = { agentId: string; title: string; model: string; prompt: string; name: string; spawnedAt: number; teammate?: boolean; after?: string; startedAt?: number }
 
 // A message typed in the pane, from its send until the agent reads it. `shown`: its lines are in
 // the log; `read`: the agent read it before they were.

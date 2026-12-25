@@ -162,6 +162,22 @@ test('/panes open draws a waiting native pane, by opening it again', async ($, o
   expect(seen.opened.map(one => one.id)).toEqual([PANE, PANE])
 })
 
+test('/panes open brings back a native pane closed with no word of it', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, HOME)
+  await spawn($, 'one')
+  seen.agents = [{ id: 'a1', status: 'running', description: 'one', type: 'general-purpose', startTime: 1 }]
+  seen.look = 'fail'
+  expect(await panes($, 'open 1')).toBe('Its pane is already open.')
+  seen.look = 'ok'
+  seen.vanish(PANE)
+
+  expect(await panes($, 'open 1')).toBe('Opening a pane for one.')
+  await settle()
+  expect([...seen.framed]).toEqual([PANE])
+  expect(texts(viewOf(seen) as LogView)[0]).toBe('one')
+})
+
 test('/panes open opens a native pane before the command answers', async ($, on) => {
   mock.clock(on)
   const seen = world(on, HOME)
