@@ -6,7 +6,12 @@ bad=""
 vout=$(claude plugin validate "$dir" 2>&1); vcode=$?
 tout=$(claude plugin test "$dir" 2>&1); tcode=$?
 pout=$(perl scripts/pane-unit.pl </dev/null 2>&1 && bash scripts/pane-test.sh 2>&1 && bash scripts/sweep-test.sh 2>&1); pcode=$?
-mout=$(node scripts/tmux-test.mjs 2>&1); mcode=$?
+if command -v node >/dev/null; then
+  mout=$(node scripts/tmux-test.mjs 2>&1); mcode=$?
+else
+  mout="tmux: skipped (needs node)"; mcode=0
+  if [ "$REQUIRE_TMUX" = 1 ]; then mcode=1; fi
+fi
 if [ $vcode -ne 0 ] || printf '%s\n' "$vout" | grep -Eq 'error TS'; then bad="validate"; fi
 if [ $tcode -ne 0 ] || printf '%s\n' "$tout" | grep -Eq '^\(fail\)|^ *[1-9][0-9]* fail'; then bad="${bad:+$bad, }test"; fi
 if [ $pcode -ne 0 ]; then bad="${bad:+$bad, }pane"; fi

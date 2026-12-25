@@ -28,11 +28,18 @@ const { detect } = await import('../subagent-panes/hooks/terminals.ts')
 const root = fileURLToPath(new URL('..', import.meta.url))
 const server = 'subagent-panes-test-' + process.pid
 const env = { ...process.env }
-const exec = (argv, input) => spawnSync(argv[0], argv.slice(1), { env, input, encoding: 'utf8', timeout: 3000 })
+// The last call that failed, by the test or by terminals.ts, which swallows it: CI has only this output.
+let failed = ''
+const exec = (argv, input) => {
+  const out = spawnSync(argv[0], argv.slice(1), { env, input, encoding: 'utf8', timeout: 3000 })
+  if (out.status !== 0) failed = '; last failing call: ' + JSON.stringify(argv) + ': ' + (out.stderr?.trim() || out.error?.message || 'exit ' + out.status)
+
+  return out
+}
 // Every call of the test's own names the private server, so none can reach another one.
 const tmux = (...args) => {
   const out = exec(['tmux', '-L', server, ...args])
-  if (out.status !== 0) throw new Error('tmux ' + args[0] + ': ' + (out.stderr || out.error?.message))
+  if (out.status !== 0) throw new Error('tmux ' + args[0] + ' failed')
 
   return out.stdout.replace(/\n$/, '')
 }
@@ -104,7 +111,7 @@ const run = async () => {
   check(width >= 79 && width <= 80, 'the first pane is ' + width + ' columns of 200, not 40%')
   check(Number(show(first.pane, '#{pane_left}')) > Number(show(session, '#{pane_width}')) - 1, "the first pane is not right of the session's")
   check(show(first.pane, '#{pane_start_command}').includes('bin/pane.pl'), 'the pane was not started with bin/pane.pl')
-  check(show(first.pane, '#{pane_current_command}') .startsWith('perl'), 'the pane does not run the viewer') // perl5.34 on macOS
+  check(show(first.pane, '#{pane_current_command}').startsWith('perl'), 'the pane does not run the viewer') // perl5.34 on macOS
 
   const sessionSize = show(session, '#{pane_width}x#{pane_height}')
   const second = await open({ slots: [], open: [first.pane], later: [] }, 'second')
@@ -121,6 +128,10 @@ const run = async () => {
   await terminal.close(first.pane)
   check(!panes().includes(first.pane) && panes().length === 3, 'the finished pane did not close')
   check(isActive(), "closing a pane moved the focus")
+  const listed = await terminal.list()
+  check(listed?.sort().join() === panes().sort().join(), 'the panes listed are ' + listed)
+  tmux('break-pane', '-d', '-s', second.pane)
+  check((await terminal.list())?.includes(second.pane), 'a pane moved to another window is not listed')
 
   await terminal.close(second.pane)
   await terminal.close(third.pane)
@@ -135,6 +146,6 @@ try {
   await run()
   console.log('tmux: ok')
 } catch (error) {
-  console.log('tmux: FAILED (' + error.message + ')')
+  console.log('tmux: FAILED (' + error.message + failed + ')')
   process.exit(1)
 }
