@@ -6,6 +6,7 @@
     "name": "Neel Singh"
   },
   "license": "Apache-2.0",
+  "types": "./types/index.d.ts",
   "userConfig": {
     "panes": {
       "type": "string",
@@ -16,6 +17,17 @@
         "off"
       ],
       "default": "on"
+    },
+    "layout": {
+      "type": "string",
+      "title": "Pane layout",
+      "description": "where panes go in Rex: split splits the session's pane, float uses a floating layer over the window, tab gives each subagent a tab of its own; tmux and iTerm2 always split",
+      "options": [
+        "split",
+        "float",
+        "tab"
+      ],
+      "default": "split"
     },
     "detail": {
       "type": "string",
