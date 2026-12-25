@@ -3,7 +3,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import { floatBounds } from './layout'
 import { whereText } from './register'
 import { detect } from './terminals'
-import { agentFiles, closed, closedLine, DIR, HOME, INBOX, ITERM, LOG, report, REX, ROOT, settle, spawn, spawnOnly, splits, TMUX, world } from './world'
+import { agentFiles, closed, closedLine, DIR, HOME, INBOX, inboxOf, ITERM, LOG, report, REX, ROOT, settle, spawn, spawnOnly, splits, TMUX, world } from './world'
 
 test('in Rex, a subagent gets a pane beside the session and its calls are logged there', { options: { detail: 'full' } }, async ($, on) => {
   const clock = mock.clock(on)
@@ -383,26 +383,135 @@ test('a line typed in a pane is sent once to that subagent and shown once as > .
   await spawn($, 'one')
   await spawn($, 'two')
 
-  seen.inboxes.set(DIR + 'a2.in', 'stop after this file\n')
-  await clock.advance(1000)
-  await clock.advance(1000)
+  seen.type('stop after this file\n', DIR + 'a2.in')
+  await settle()
+  await clock.advance(2000)
 
   expect(seen.sent).toEqual([{ to: 'a2', text: 'stop after this file' }])
   expect(seen.logs.get(DIR + 'a2.log')).toBe('two\nhaiku-5-5\n\n> stop after this file\n\x01m1   (queued)\n')
   expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n')
-  seen.inboxes.set(DIR + 'a2.in', 'stop after this file\nthen the next\n')
-  await clock.advance(1000)
+  seen.type('then the next\n', DIR + 'a2.in')
+  await settle()
   expect(seen.sent.map(s => s.text)).toEqual(['stop after this file', 'then the next'])
 })
 
-test('an empty typed line sends nothing, and a pane with no inbox is left alone', async ($, on) => {
+test('a typed line is sent as it is written, without waiting for the timer', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+  expect(seen.children.filter(child => inboxOf(child.argv)).map(child => child.argv)).toEqual([
+    ['/bin/sh', '-c', ': >> "$1"; exec tail -n +"$2" -F "$1"', 'sh', INBOX, '1'],
+  ])
+
+  seen.type('stop there\n')
+  await settle()
+
+  expect(seen.sent).toEqual([{ to: 'a1', text: 'stop there' }])
+  expect(seen.logs.get(LOG)).toContain('> stop there\n')
+})
+
+test('an inbox child that died is started again from the next line', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  const inboxChildren = () => seen.children.filter(child => inboxOf(child.argv))
+  await spawn($, 'one')
+  // a blank line is a line of the inbox too
+  seen.type('first\n\nthird\n')
+  await settle()
+
+  inboxChildren()[0]?.exit()
+  await settle()
+  // typed while none follows the inbox
+  seen.type('fourth\n')
+  await clock.advance(1000)
+  await settle()
+
+  expect(inboxChildren().map(child => child.argv.at(-1))).toEqual(['1', '4'])
+  expect(seen.sent.map(s => s.text)).toEqual(['first', 'third', 'fourth'])
+  await clock.advance(2000)
+  expect(inboxChildren().length).toBe(2)
+})
+
+test('an inbox child that cannot start costs no pane', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, TMUX, undefined, { noOpen: true })
+  await spawn($, 'one')
+  await clock.advance(1000)
+  await report($, 'a1', 'completed')
+  await clock.advance(20000)
+  await settle()
+
+  expect(closed(seen.runs, 'tmux kill-pane -t %2')).toBe(1)
+  expect(agentFiles(seen.logs)).toEqual([])
+})
+
+const inboxOpen = (children: Array<{ argv: string[]; open: boolean }>) =>
+  children.filter(child => inboxOf(child.argv)).map(child => child.open)
+
+test('the inbox child ends with its pane: a timed close', async ($, on) => {
+  const clock = mock.clock(on)
+  const { children, unheeded } = world(on, REX)
+  await spawn($, 'one')
+  await report($, 'a1', 'completed')
+  await clock.advance(19000)
+  expect(inboxOpen(children)).toEqual([true])
+  await clock.advance(1000)
+  await settle()
+  await clock.advance(1000)
+
+  expect(inboxOpen(children)).toEqual([false])
+  expect(unheeded).toEqual([])
+})
+
+test('the inbox child ends with its pane: a reused slot', async ($, on) => {
+  const clock = mock.clock(on)
+  const { children, unheeded } = world(on, REX)
+  await spawn($, 'one')
+  await report($, 'a1', 'completed')
+  await clock.advance(0)
+  await spawn($, 'two')
+  await clock.advance(1000)
+
+  expect(inboxOpen(children)).toEqual([false, true])
+  expect(unheeded).toEqual([])
+})
+
+for (const status of ['running', 'failed']) {
+  test('the inbox child ends with its pane: a close by hand, its subagent ' + status, async ($, on) => {
+    const clock = mock.clock(on)
+    const { children, unheeded, closeByHand } = world(on, REX)
+    await spawn($, 'one')
+    if (status === 'failed') await report($, 'a1', 'failed')
+    await clock.advance(0)
+    closeByHand('block:n1')
+    await settle()
+    await clock.advance(1000)
+
+    expect(inboxOpen(children)).toEqual([false])
+    expect(unheeded).toEqual([])
+  })
+}
+
+test('the inbox child ends with its pane: the session end, a failed pane included', async ($, on) => {
+  const clock = mock.clock(on)
+  const { children, unheeded } = world(on, REX)
+  await spawn($, 'one')
+  await spawn($, 'two')
+  await report($, 'a1', 'failed')
+  await clock.advance(0)
+  await $.session.end({ reason: 'exit' } as never)
+
+  expect(inboxOpen(children)).toEqual([false, false])
+  expect(unheeded).toEqual([])
+})
+
+test('an empty typed line sends nothing', async ($, on) => {
   const clock = mock.clock(on)
   const seen = world(on, REX)
   await spawn($, 'one')
 
-  await clock.advance(2000)
-  seen.inboxes.set(INBOX, '\n   \n')
-  await clock.advance(1000)
+  seen.type('\n   \n')
+  await settle()
 
   expect(seen.sent).toEqual([])
   expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n')
@@ -414,8 +523,8 @@ test('a line typed after the subagent reported sends nothing and says so in the 
   await spawn($, 'one')
   await report($, 'a1', 'failed', 'broke')
 
-  seen.inboxes.set(INBOX, 'one more thing\n')
-  await clock.advance(1000)
+  seen.type('one more thing\n')
+  await settle()
 
   expect(seen.sent).toEqual([])
   expect(seen.logs.get(LOG)).toContain('> one more thing\n  (not delivered: the subagent had finished)')
@@ -433,8 +542,8 @@ test('a typed message is queued until the subagent reads it, then read', async (
   const seen = world(on, REX)
   await spawn($, 'one')
 
-  seen.inboxes.set(INBOX, 'stop after this file\nand then rest\n')
-  await clock.advance(1000)
+  seen.type('stop after this file\nand then rest\n')
+  await settle()
   expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n\n> stop after this file\n\x01m1   (queued)\n\n> and then rest\n\x01m2   (queued)\n')
 
   // the queue's own record of a message is not the subagent reading it
@@ -453,8 +562,8 @@ test('a typed message the subagent never read says so when it finishes', async (
   const seen = world(on, REX)
   await spawn($, 'one')
 
-  seen.inboxes.set(INBOX, 'too late\n')
-  await clock.advance(1000)
+  seen.type('too late\n')
+  await settle()
   await report($, 'a1', 'completed', 'done')
   await settle()
 
@@ -466,8 +575,8 @@ test('a message the engine does not deliver is reported in the pane', async ($, 
   const seen = world(on, REX, undefined, { sent: { isDelivered: false, reason: 'no such agent' } })
   await spawn($, 'one')
 
-  seen.inboxes.set(INBOX, 'hello\n')
-  await clock.advance(1000)
+  seen.type('hello\n')
+  await settle()
 
   expect(seen.logs.get(LOG)).toContain('> hello\n  (not delivered)\n')
 })
@@ -605,8 +714,8 @@ test('a send that throws is shown as not delivered', async ($, on) => {
   const seen = world(on, REX, undefined, { sent: 'throw' })
   await spawn($, 'one')
 
-  seen.inboxes.set(INBOX, 'hi\n')
-  await clock.advance(1000)
+  seen.type('hi\n')
+  await settle()
 
   expect(seen.logs.get(LOG)).toContain('> hi\n  (not delivered)\n')
 })
@@ -649,8 +758,8 @@ test('a log line is cut at 240 characters', { options: { detail: 'full' } }, asy
   const seen = world(on, REX)
   await spawn($, 'one')
 
-  seen.inboxes.set(INBOX, 'q'.repeat(400) + '\n')
-  await clock.advance(1000)
+  seen.type('q'.repeat(400) + '\n')
+  await settle()
 
   expect((seen.logs.get(LOG) as string).split('\n').at(-3)).toBe('> ' + 'q'.repeat(237) + '…')
 })
@@ -867,21 +976,23 @@ test('the description is one line in the header and the label', async ($, on) =>
   expect(runs.find(argv => argv[1] === 'split')).toContain('agent:Review totals.js now')
 })
 
-test('a send that never answers is not delivered after 3000 ms, and the poll goes on', async ($, on) => {
+test('a send that never answers holds up no other pane', async ($, on) => {
   const clock = mock.clock(on)
   const seen = world(on, REX)
   await spawn($, 'one')
   await spawn($, 'two')
 
-  seen.inboxes.set(INBOX, 'stall\n')
-  seen.inboxes.set(DIR + 'a2.in', 'hello\n')
-  await clock.advance(1000)
-  await clock.advance(3000)
-  await clock.advance(1000)
-
-  expect(seen.logs.get(LOG)).toContain('> stall\n  (not delivered)\n')
+  seen.type('stall\nafter it\n')
+  seen.type('hello\n', DIR + 'a2.in')
+  await settle()
   expect(seen.sent.map(s => s.text)).toEqual(['stall', 'hello'])
   expect(seen.logs.get(DIR + 'a2.log')).toContain('> hello\n')
+  await clock.advance(3000)
+  await settle()
+
+  // given up after 3 s: the next line of its own pane goes then
+  expect(seen.logs.get(LOG)).toContain('> stall\n  (not delivered)\n')
+  expect(seen.sent.map(s => s.text)).toEqual(['stall', 'hello', 'after it'])
 })
 
 test('on the first spawn only, files that no pane owns are removed from the session folder', async ($, on) => {
@@ -901,8 +1012,8 @@ test('a log line is cut on a whole character', { options: { detail: 'full' } }, 
   const seen = world(on, REX)
   await spawn($, 'one')
 
-  seen.inboxes.set(INBOX, '😀'.repeat(300) + '\n')
-  await clock.advance(1000)
+  seen.type('😀'.repeat(300) + '\n')
+  await settle()
 
   expect((seen.logs.get(LOG) as string).split('\n').at(-3)).toBe('> ' + '😀'.repeat(237) + '…')
 })
@@ -1777,6 +1888,29 @@ const turnEnd = ($: any, agentId: string) =>
 const wake = ($: any, agentId: string, text: string) => $.turn.start({ text, turnId: 't2', agentId } as never)
 const teammate = ($: any) => spawnWith($, { description: 'probe', name: 'probe', isTeammate: true })
 
+test('a teammate woken while its old files go keeps its new log', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await teammate($)
+  await turnEnd($, 'a1')
+  await clock.advance(0)
+  await settle()
+  let release = () => {}
+  seen.closeGate = new Promise<void>(resolve => { release = resolve })
+  // the idle pane's slot is taken, and its close is slow
+  seen.spawned = {}
+  await spawn($, 'two')
+
+  const woken = wake($, 'a1', 'go on')
+  await settle()
+  release()
+  await woken
+  await settle()
+
+  expect(seen.logs.get(LOG)).toContain('┃ go on')
+  expect(seen.inboxes.has(INBOX)).toBe(true)
+})
+
 test('a teammate that goes idle is marked idle, and its pane closes 20 s later with its files', async ($, on) => {
   const clock = mock.clock(on)
   const seen = world(on, REX)
@@ -2156,9 +2290,8 @@ test('an image pasted in a pane is sent as its file, shown as its mark, and remo
   // a pasted path's copy keeps its kind
   const jpg = DIR + 'a1.img3.jpg'
   // a path that is not the pane's own image, and an image whose mark was deleted, are left out
-  seen.inboxes.set(INBOX, '[Image #1] what is wrong here [Image #3]\x1f' + png + '\x1f/etc/passwd\x1f' + DIR + 'a1.img2.png\x1f' + jpg + '\n')
+  seen.type('[Image #1] what is wrong here [Image #3]\x1f' + png + '\x1f/etc/passwd\x1f' + DIR + 'a1.img2.png\x1f' + jpg + '\n')
 
-  await clock.advance(1000)
   await settle()
   expect(seen.sent.map(s => s.text)).toEqual(['[Image #1] what is wrong here [Image #3]\n\n[Image #1] is the file ' + png + ' (open it with the Read tool to see it)\n[Image #3] is the file ' + jpg + ' (open it with the Read tool to see it)'])
   expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n\n> [Image #1] what is wrong here [Image #3]\n\x01m1   (queued)\n')
@@ -2173,6 +2306,7 @@ test('an image pasted in a pane is sent as its file, shown as its mark, and remo
 })
 
 const EVENTS = ['rex', 'events', '-s', 'block:me', '--json']
+const eventsOf = <T extends { argv: string[] }>(children: T[]) => children.filter(child => child.argv[1] === 'events')
 // How many times the files of a log were removed.
 const removals = (runs: string[][], log = LOG) => runs.filter(argv => argv[0] === '/bin/rm' && argv.includes(log)).length
 
@@ -2200,12 +2334,28 @@ test('Rex, a message typed just before the pane is closed by hand still reaches 
   const { sent, inboxes, closeByHand } = world(on, REX)
   await spawn($, 'one')
 
+  // in the inbox, and not printed by its child yet
   inboxes.set(INBOX, 'stop there\n')
   closeByHand('block:n1')
   await settle()
-  await clock.advance(1000)
 
   expect(sent.map(message => message.text)).toEqual(['stop there'])
+})
+
+test('Rex, the lines behind a slow send when the pane is closed by hand are sent once each, after it', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+
+  seen.type('first\n\nstall\nlast\n')
+  await settle()
+  seen.closeByHand('block:n1')
+  await settle()
+  expect(seen.sent.map(s => s.text)).toEqual(['first', 'stall'])
+  await clock.advance(3000)
+  await settle()
+
+  expect(seen.sent.map(s => s.text)).toEqual(['first', 'stall', 'last'])
 })
 
 test('Rex, closing a pane by hand lets a waiting opening in', async ($, on) => {
@@ -2337,7 +2487,7 @@ test('a pane the mod closes is not taken for one closed by hand', async ($, on) 
   release()
   await settle()
 
-  expect(children.length).toBe(1)
+  expect(eventsOf(children).length).toBe(1)
   expect(closed(runs, 'rex block close block:n1')).toBe(1)
   expect(closed(runs, 'rex block close block:n2')).toBe(1)
   expect(removals(runs, DIR + 'a2.log')).toBe(1)
@@ -2348,14 +2498,14 @@ test('the events child is started once, and again after it died', async ($, on) 
   const { children } = world(on, REX)
   await spawn($, 'one')
   await spawn($, 'two')
-  expect(children.map(child => child.argv)).toEqual([EVENTS])
+  expect(eventsOf(children).map(child => child.argv)).toEqual([EVENTS])
 
-  children[0]?.exit()
+  eventsOf(children)[0]?.exit()
   await settle()
-  expect(children.length).toBe(1)
+  expect(eventsOf(children).length).toBe(1)
   await spawn($, 'three')
 
-  expect(children.map(child => child.argv)).toEqual([EVENTS, EVENTS])
+  expect(eventsOf(children).map(child => child.argv)).toEqual([EVENTS, EVENTS])
 })
 
 test('an events child that cannot start costs no pane', async ($, on) => {
@@ -2375,10 +2525,10 @@ test('the session end closes the events child, and the next session starts its o
 
   await $.session.end({ reason: 'clear' } as never)
   await settle()
-  expect(children.map(child => child.open)).toEqual([false])
+  expect(eventsOf(children).map(child => child.open)).toEqual([false])
   await spawn($, 'two')
 
-  expect(children.map(child => child.open)).toEqual([false, true])
+  expect(eventsOf(children).map(child => child.open)).toEqual([false, true])
 })
 
 test('tmux starts no events child', async ($, on) => {
@@ -2387,7 +2537,7 @@ test('tmux starts no events child', async ($, on) => {
   await spawn($, 'one')
 
   expect(runs.some(argv => argv[1] === 'split-window')).toBe(true)
-  expect(children).toEqual([])
+  expect(children.map(child => inboxOf(child.argv))).toEqual([INBOX])
 })
 
 test('Rex, a closed block is read from its event line whatever the reason, and from no other line', () => {

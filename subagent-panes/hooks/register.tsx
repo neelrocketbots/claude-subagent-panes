@@ -1,6 +1,6 @@
 import type { EngineInterface, Register } from 'claude-code'
 
-import { lines, type Lines } from './stream'
+import { lines as readLines, type Lines } from './stream'
 import { detect, type PanesLayout, type Sys, type Terminal } from './terminals'
 
 const CLOSE_AFTER_MS = 20000
@@ -40,7 +40,11 @@ type Pane = {
   gaveUp?: boolean
   log: string
   inbox: string
+  // How many lines of the inbox were taken, blank ones included.
   handled: number
+  // The child that hands on the lines typed in the pane, while it runs, and the last one's delivery.
+  inboxLines?: Lines
+  delivering?: Promise<void>
   root: string
   home: string
   // A step of the agent's loop in progress: its reply is read when it ends.
@@ -222,15 +226,15 @@ const oneLine = (text: string) => strip(text).replace(/\s+/g, ' ').trim()
 
 // What a subagent said, kept to a few lines: one blank line at most between others.
 const clip = (text: string) => {
-  const lines: string[] = []
+  const kept: string[] = []
   for (const raw of text.replace(/\r/g, '').split('\n')) {
     const row = raw.trimEnd()
-    if (row === '' && (lines.length === 0 || lines[lines.length - 1] === '')) continue
-    lines.push(row)
+    if (row === '' && (kept.length === 0 || kept[kept.length - 1] === '')) continue
+    kept.push(row)
   }
-  while (lines[lines.length - 1] === '') lines.pop()
-  let out = lines.slice(0, MAX_REPLY_LINES).join('\n')
-  let cut = lines.length > MAX_REPLY_LINES
+  while (kept[kept.length - 1] === '') kept.pop()
+  let out = kept.slice(0, MAX_REPLY_LINES).join('\n')
+  let cut = kept.length > MAX_REPLY_LINES
   if (length(out) > MAX_REPLY_CHARS) {
     out = head(out, MAX_REPLY_CHARS)
     cut = true
@@ -269,7 +273,6 @@ const STEP_WAIT_MS = 1500
 const HOLD_MS = 2000
 let poller: { cancel: () => void } | undefined
 let clockSeq = 0
-let busy = false
 
 const sysOf = ($: EngineInterface): Sys => ({
   run: (argv, stdin) => $.process.run(argv, stdin === undefined ? LIMIT : { stdin, ...LIMIT }),
@@ -358,7 +361,7 @@ export const whereText = (cwd: string, status: string, dirs: { root: string; hom
 }
 
 // Where each running agent works, sent to its viewer when it has changed: at once for a new
-// agent, then every few polls. Detached from the poll, so a slow git holds up no typed message.
+// agent, then every few polls. Detached from the poll, so a slow git holds up no token figure.
 const locate = async ($: EngineInterface) => {
   if (locating) return
   const due = whereTick++ % WHERE_EVERY === 0
@@ -432,9 +435,16 @@ const pull = async ($: EngineInterface, agentId: string) => {
   if (said.length) await append($, agentId, said.join('\n'))
 }
 
-// Through the agent's chain, so a line being appended cannot recreate the log after it.
-const removeFiles = async ($: EngineInterface, pane: Pane) => {
-  await enqueue(pane.id, () => sysOf($).run(['/bin/rm', '-f', pane.log, pane.inbox, ...pane.images]).catch(() => undefined))
+// Through the agent's chain, so a line being appended cannot recreate the log after it. It takes
+// its place there at once, with the pane's close still going on: a teammate woken meanwhile waits
+// for it before it writes a log of the same name. The inbox child ends first: tail would go on
+// waiting for a removed file.
+const removeFiles = async ($: EngineInterface, pane: Pane, closing?: Promise<void>) => {
+  await enqueue(pane.id, async () => {
+    await closing?.catch(() => undefined)
+    await unlisten($, pane)
+    await sysOf($).run(['/bin/rm', '-f', pane.log, pane.inbox, ...pane.images]).catch(() => undefined)
+  })
 }
 
 // A wait that never holds longer than ms: the answer, or nothing.
@@ -454,64 +464,84 @@ const within = async <T,>($: EngineInterface, ms: number, wait: Promise<T>): Pro
   }
 }
 
-// One pass over every open pane's inbox: new lines go to the subagent, and each is echoed
-// into the pane as "you: ...", or answered there when it cannot be delivered.
+// One line typed in the pane: sent to the subagent and echoed into the pane as "> ...", or
+// answered there when it cannot be delivered.
+const deliver = async ($: EngineInterface, pane: Pane, line: string) => {
+  // Counted before it is sent, blank or not: a line is never sent twice, and a child started again
+  // knows where to go on.
+  pane.handled++
+  // The viewer puts each pasted image's file after the text, a unit separator before each.
+  const [typed = '', ...files] = line.split(IMAGE)
+  if (typed.trim() === '') return
+  // Only the pane's own image files count, each named by the mark the line still carries.
+  const images = files
+    .map(path => ({ path, n: new RegExp('^' + escape(pane.inbox.slice(0, -3)) + '\\.img(\\d+)\\.(?:png|jpe?g|gif|webp)$').exec(path)?.[1] }))
+    .filter(image => image.n !== undefined && typed.includes('[Image #' + image.n + ']'))
+  pane.images.push(...images.map(image => image.path))
+  if (pane.status !== undefined) {
+    return append($, pane.id, '\n> ' + typed + '\n  (not delivered: the subagent had finished)')
+  }
+  // A message is plain text: an image goes as its file, which the agent opens itself.
+  const text = typed + (images.length ? '\n\n' + images.map(image => '[Image #' + image.n + '] is the file ' + image.path + ' (open it with the Read tool to see it)').join('\n') : '')
+  // Delivered means queued for the agent, not read: the message waits from before the send,
+  // so a read that comes at once is not missed, and its line says which of the two it is.
+  const entry: Typed = { id: 'm' + ++pane.typed, text: text.trim() }
+  pane.queued.push(entry)
+  const sent = await within($, SEND_LIMIT_MS, $.session.send({ to: { agentId: pane.id }, text }).catch(() => undefined))
+  if (!sent?.isDelivered) {
+    const at = pane.queued.indexOf(entry)
+    if (at >= 0) pane.queued.splice(at, 1)
+
+    return append($, pane.id, '\n> ' + typed + '\n  (not delivered)')
+  }
+  await enqueue(pane.id, async () => {
+    await append($, pane.id, '\n> ' + typed)
+    // The calls after it are a new group, under it.
+    pane.group = undefined
+    entry.shown = true
+    await mark($, pane, GROUP + entry.id + ' ', entry.read ? READ : QUEUED)
+  })
+}
+
+// Prints each line of the inbox from a given one on, as it is written. The inbox is made first:
+// tail looks for a missing file only once a second.
+const FOLLOW = ': >> "$1"; exec tail -n +"$2" -F "$1"'
+
+// Starts the child that hands on what is typed in the pane, when it has none. Nothing waits for it.
+const listen = ($: EngineInterface, pane: Pane) => {
+  if (pane.inboxLines) return
+  // Held before the child has started, so a pane closed meanwhile closes it too.
+  const mine: Lines = { close: async () => (await child)?.close() }
+  pane.inboxLines = mine
+  const child = readLines(
+    $,
+    ['/bin/sh', '-c', FOLLOW, 'sh', pane.inbox, String(pane.handled + 1)],
+    line => (pane.delivering = deliver($, pane, line)),
+    () => {
+      if (pane.inboxLines === mine) pane.inboxLines = undefined
+    },
+  )
+}
+
+// Ends that child. One that does not answer is waited for no longer than a terminal call.
+const unlisten = async ($: EngineInterface, pane: Pane) => {
+  if (pane.inboxLines) await within($, LIMIT.timeoutMs, pane.inboxLines.close())
+}
+
+// The person closed the pane of a subagent still running: a message typed just before may not
+// have been handed on yet, so what the child leaves in the inbox is read from there.
+const hearLast = async ($: EngineInterface, pane: Pane) => {
+  await unlisten($, pane)
+  await pane.delivering?.catch(() => undefined)
+  const text = await $.fs.read(pane.inbox)
+  for (const line of text.split('\n').slice(pane.handled, -1)) await deliver($, pane, line)
+}
+
+// Once a second: the footers and token figures, and an inbox child for each open pane whose own has died.
 const poll = async ($: EngineInterface) => {
   void locate($).catch(() => undefined)
-  if (busy) return
-  busy = true
-  try {
-    await tokens($, [...held.values()]).catch(() => undefined)
-    for (const [agentId, pane] of [...held]) {
-      // A pane closed by hand may leave a message typed just before.
-      if (!pane.pane && !pane.gaveUp) continue
-      // No inbox before anything is typed is the normal case: look first, so no read fails.
-      if (!(await $.fs.exists(pane.inbox))) continue
-      const text = await $.fs.read(pane.inbox).catch(() => undefined)
-      if (text === undefined) continue
-      const lines = text.split('\n').slice(0, -1)
-      const fresh = lines.slice(pane.handled)
-      pane.handled = lines.length
-      for (const line of fresh) {
-        // The viewer puts each pasted image's file after the text, a unit separator before each.
-        const [typed = '', ...files] = line.split(IMAGE)
-        if (typed.trim() === '') continue
-        // Only the pane's own image files count, each named by the mark the line still carries.
-        const images = files
-          .map(path => ({ path, n: new RegExp('^' + escape(pane.inbox.slice(0, -3)) + '\\.img(\\d+)\\.(?:png|jpe?g|gif|webp)$').exec(path)?.[1] }))
-          .filter(image => image.n !== undefined && typed.includes('[Image #' + image.n + ']'))
-        pane.images.push(...images.map(image => image.path))
-        if (pane.status !== undefined) {
-          await append($, agentId, '\n> ' + typed + '\n  (not delivered: the subagent had finished)')
-          continue
-        }
-        // A message is plain text: an image goes as its file, which the agent opens itself.
-        const text = typed + (images.length ? '\n\n' + images.map(image => '[Image #' + image.n + '] is the file ' + image.path + ' (open it with the Read tool to see it)').join('\n') : '')
-        // Delivered means queued for the agent, not read: the message waits from before the send,
-        // so a read that comes at once is not missed, and its line says which of the two it is.
-        const entry: Typed = { id: 'm' + ++pane.typed, text: text.trim() }
-        pane.queued.push(entry)
-        const sent = await within($, SEND_LIMIT_MS, $.session.send({ to: { agentId }, text }).catch(() => undefined))
-        if (!sent?.isDelivered) {
-          const at = pane.queued.indexOf(entry)
-          if (at >= 0) pane.queued.splice(at, 1)
-          await append($, agentId, '\n> ' + typed + '\n  (not delivered)')
-          continue
-        }
-        await enqueue(agentId, async () => {
-          await append($, agentId, '\n> ' + typed)
-          // The calls after it are a new group, under it.
-          pane.group = undefined
-          entry.shown = true
-          await mark($, pane, GROUP + entry.id + ' ', entry.read ? READ : QUEUED)
-        })
-      }
-    }
-  } catch {
-    // The next pass tries again.
-  } finally {
-    busy = false
-  }
+  for (const pane of held.values()) if (pane.pane) listen($, pane)
+  await tokens($, [...held.values()]).catch(() => undefined)
 }
 
 // Starts the agent's log at its spawn, so nothing it does is lost whether or not a pane opens
@@ -564,6 +594,8 @@ const track = async ($: EngineInterface, input: { agentId: string; title: string
   await ready
   const title = oneLine(input.title) || 'subagent'
   const root = await $.session.cwd().catch(() => '')
+  // The files of its last pane (a teammate's) have the same names: they go first.
+  await chains.get(input.agentId)
   await $.fs.write(log, title + '\n' + oneLine(short(input.model)) + '\n' + promptBlock(input.prompt, { root, home }))
   const agent: Pane = {
     id: input.agentId, title, terminal, spawnedAt: input.spawnedAt, log, inbox, handled: 0,
@@ -573,7 +605,7 @@ const track = async ($: EngineInterface, input: { agentId: string; title: string
   try {
     poller ??= $.clock.every(POLL_MS, () => void poll($))
   } catch {
-    // No clock: typing is not polled.
+    // No clock: no footer and no token figures, and an inbox child that dies is not replaced.
   }
 
   return { agent, title }
@@ -649,10 +681,10 @@ const follow = async ($: EngineInterface, input: Spawned, retry: boolean) => {
 const whys = new Map<string, string[]>()
 const explain = async ($: EngineInterface, agent: Pane, outcome: string) => {
   const file = agent.log.slice(0, agent.log.lastIndexOf('/') + 1) + 'why.txt'
-  const lines = whys.get(file) ?? []
-  whys.set(file, lines)
-  lines.push(new Date().toISOString() + ' ' + agent.id + ' (' + agent.title + '): ' + [outcome, ...agent.notes].join('; '))
-  await $.fs.write(file, lines.join('\n') + '\n').catch(() => undefined)
+  const told = whys.get(file) ?? []
+  whys.set(file, told)
+  told.push(new Date().toISOString() + ' ' + agent.id + ' (' + agent.title + '): ' + [outcome, ...agent.notes].join('; '))
+  await $.fs.write(file, told.join('\n') + '\n').catch(() => undefined)
 }
 
 const place = async ($: EngineInterface, agent: Pane): Promise<boolean> => {
@@ -717,6 +749,7 @@ const paneGone = ($: EngineInterface, paneId: string) => {
   agent.timer?.cancel()
   // Emptied for the work still to come too: a report being written must not set a timer for it.
   agent.pane = undefined
+  if (agent.status === undefined) void hearLast($, agent).catch(() => undefined)
   giveUp($, agent)
   kick($)
 }
@@ -731,7 +764,7 @@ const heedClosings = ($: EngineInterface, { closings: source }: Terminal) => {
   if (!source || closings) return
   const mine: Closings = {}
   closings = mine
-  mine.child = lines(
+  mine.child = readLines(
     $,
     source.argv,
     line => {
@@ -810,12 +843,12 @@ const openOnce = async (
   }
   agent.pane = pane
   heedClosings($, agent.terminal)
+  listen($, agent)
   const old = plan.reuse ? [...held.values()].find(p => p.pane === plan.reuse) : undefined
   if (old) {
     old.timer?.cancel()
     held.delete(old.id)
-    await agent.terminal.close(plan.reuse as string)
-    await removeFiles($, old)
+    await removeFiles($, old, agent.terminal.close(plan.reuse as string))
   }
   // An agent that reported before its pane opened gets it, finished, for 20 s.
   armClose($, agent)
@@ -830,12 +863,8 @@ const closeAgent = async ($: EngineInterface, agentId: string) => {
   // Closed early (a teammate woken): its timer must not close what is held under its id next.
   agent.timer?.cancel()
   held.delete(agentId)
-  try {
-    if (agent.pane) await agent.terminal.close(agent.pane)
-  } finally {
-    await removeFiles($, agent)
-    kick($)
-  }
+  await removeFiles($, agent, agent.pane ? agent.terminal.close(agent.pane) : undefined)
+  kick($)
 }
 
 export const register: Register = (on, options) => {
@@ -1097,18 +1126,13 @@ export const register: Register = (on, options) => {
     looked.clear()
     opening.clear()
     waiting.length = 0
-    await Promise.all(
-      panes.map(async pane => {
-        try {
-          // An agent that never reported counts as stopped.
-          if (pane.pane && (pane.status ?? 'stopped') !== 'failed') await pane.terminal.close(pane.pane)
-        } catch {
-          // Ending must never wait on or fail for a pane.
-        }
-        await removeFiles($, pane)
-      }),
-    ).catch(() => undefined)
-    if (unheard) await within($, LIMIT.timeoutMs, unheard)
+    await Promise.all([
+      unheard && within($, LIMIT.timeoutMs, unheard),
+      ...panes.map(pane =>
+        // An agent that never reported counts as stopped.
+        removeFiles($, pane, pane.pane && (pane.status ?? 'stopped') !== 'failed' ? pane.terminal.close(pane.pane) : undefined),
+      ),
+    ]).catch(() => undefined)
 
     return next(e)
   })

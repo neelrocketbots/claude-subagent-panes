@@ -87,12 +87,20 @@ export const world = (
     agents: [] as Array<Record<string, unknown>>,
     // every child held open so far, in the order they were started
     children: [] as Child[],
+    // inboxes removed with their child still following them
+    unheeded: [] as string[],
+    // the person enters a line in the pane of that inbox, which its child prints at once
+    type: (text: string, inbox = INBOX) => {
+      seen.inboxes.set(inbox, (seen.inboxes.get(inbox) ?? '') + text)
+      for (const child of following(inbox)) child.say(text)
+    },
     // the person closes a Rex pane: its room goes to its neighbour, and Rex says so
     closeByHand: (block: string) => {
       layout = without(layout, block)
       tellClosed(block)
     },
   }
+  const following = (inbox: string) => seen.children.filter(child => child.open && inboxOf(child.argv) === inbox)
   let made = 0
   let layout: any = { rect: [0, 0, 1, 1], block_id: 'block:me' }
   const split = (node: any, block: string, dir: string, fresh: string): any => {
@@ -158,7 +166,6 @@ export const world = (
 
     return gate && gate.path === e.path ? gate.wait.then(() => ({ value: undefined })) : { value: undefined }
   })
-  on('fs.exists', (_: unknown, e: any) => ({ value: seen.inboxes.has(e.path) }))
   on('fs.read', (_: unknown, e: any) => {
     if (!seen.inboxes.has(e.path)) throw new Error('ENOENT')
 
@@ -179,6 +186,13 @@ export const world = (
     const started = startChild([...e.argv])
     seen.children.push(started.child)
     begun.push(started)
+    const inbox = inboxOf(started.child.argv)
+    if (inbox) {
+      // made where it is missing, then printed from the line asked for
+      seen.inboxes.set(inbox, seen.inboxes.get(inbox) ?? '')
+      const text = (seen.inboxes.get(inbox) ?? '').split('\n').slice(Number(e.argv.at(-1)) - 1).join('\n')
+      if (text) started.child.say(text)
+    }
 
     return { value: {} }
   })
@@ -211,7 +225,13 @@ export const world = (
       const keep = argv.slice(5)
       for (const path of [...seen.logs.keys()]) if (path.startsWith(dir + '/') && !keep.includes(path.slice(dir.length + 1))) seen.logs.delete(path)
     }
-    if (argv[0] === '/bin/rm') for (const path of argv.slice(2)) seen.logs.delete(path)
+    if (argv[0] === '/bin/rm') {
+      for (const path of argv.slice(2)) {
+        seen.logs.delete(path)
+        seen.inboxes.delete(path)
+        if (following(path).length) seen.unheeded.push(path)
+      }
+    }
     if (argv[0] === '/bin/sh' && argv[2]?.startsWith('cat')) {
       const path = String(argv.at(-1))
       const text = String(e.init?.stdin ?? '')
@@ -299,6 +319,9 @@ export const world = (
 
   return seen
 }
+
+// The inbox a held child follows, when it is one that does.
+export const inboxOf = (argv: string[]) => (argv[0] === '/bin/sh' ? argv.at(-2) : undefined)
 
 // The line `rex events --json` prints when a block closes.
 export const closedLine = (block: string, reason = 'request') =>

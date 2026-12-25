@@ -68,7 +68,7 @@ Set `detail` to `full` to list each tool call with the start of its result.
 
 ## Typing into a pane
 
-The input line at the bottom sends what you type to the subagent as a message. It shows as `> ...` with `(queued)` under it, which turns into `(read)` when the subagent takes the message in, between two of its steps. `(not delivered)` means it did not arrive, and `(not read: the subagent finished first)` that it arrived too late. The input locks once the subagent reports.
+The input line at the bottom sends what you type to the subagent as a message, as soon as you press Enter. It shows as `> ...` with `(queued)` under it, which turns into `(read)` when the subagent takes the message in, between two of its steps. `(not delivered)` means it did not arrive, and `(not read: the subagent finished first)` that it arrived too late. The input locks once the subagent reports.
 
 Ctrl+V pastes the image on the clipboard: it shows as `[Image #1]` in the line and is sent with it. So does an image file's path, which is what some terminals paste for a copied image and what dropping a file types. In Rex, kitty and Ghostty (not under tmux) a thumbnail of each image is drawn under the sent line. A message is plain text, so the image goes as a file in the session's cache folder, which the subagent opens with its Read tool (it may ask for permission to read it). It needs macOS, or `wl-paste` or `xclip` elsewhere.
 
