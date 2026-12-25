@@ -4061,7 +4061,7 @@ test('after a reload a failed subagent\'s pane stays where only its status was k
   expect(seen.logs.get(LOG)).toContain('✗ failed')
 })
 
-test('a call that comes while the session ends, or after, is not followed; a spawn after it is', async ($, on) => {
+test('a call that comes while the session ends is not followed, and the next one gets a fresh pane', async ($, on) => {
   const clock = mock.clock(on)
   const seen = world(on, REX)
   await spawn($, 'one')
@@ -4075,14 +4075,87 @@ test('a call that comes while the session ends, or after, is not followed; a spa
   release()
   seen.splitGate = undefined
   await ended
-  await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' })
   await clock.advance(0)
   await settle()
 
   expect(splits(seen.runs).length).toBe(2)
   expect(agentFiles(seen.logs)).toEqual([])
-  await spawn($, 'three')
+  // it lives on through a /clear
+  await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' })
+  await clock.advance(0)
+  await settle()
   expect(splits(seen.runs).length).toBe(3)
+  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n\n\x01g1   Ran 1 shell command\n')
+  expect(seen.state.value.value.panes).toMatchObject([{ id: 'a1', pane: 'block:n3' }])
+})
+
+test('a forked skill started after a /clear gets its pane at its first call, headed by its skill text', FULL, async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+  await $.session.end({ reason: 'clear' } as never)
+  seen.agents = [FORK]
+  await wake($, 'f1', 'Base directory for this skill: /plugins/x/skills/review\n\nReview the diff.')
+  await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'f1' })
+  await clock.advance(0)
+  await settle()
+
+  expect(splits(seen.runs).length).toBe(2)
+  expect(seen.logs.get(FORK_LOG)).toBe('/code-review\nopus-5-5\n\n┃ Review the diff.\n\n⏺ Bash(ls)\n')
+})
+
+for (const begun of ['before', 'during']) {
+  test('a call begun ' + begun + ' the session end and going on after it opens nothing', async ($, on) => {
+    const clock = mock.clock(on)
+    const seen = world(on, REX)
+    seen.agents = [FORK]
+    let release = () => {}
+    const gate = new Promise<void>(resolve => { release = resolve })
+    if (begun === 'before') seen.listGate = gate
+    else seen.stateGate = gate
+    const first = begun === 'before' ? undefined : $.session.end({ reason: 'clear' } as never)
+    if (first) await settle()
+    const call = $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'f1' })
+    await settle()
+    if (!first) await $.session.end({ reason: 'clear' } as never)
+    release()
+    await Promise.all([first, call])
+    await clock.advance(0)
+    await settle()
+
+    expect(splits(seen.runs)).toEqual([])
+    expect(agentFiles(seen.logs)).toEqual([])
+  })
+}
+
+test('/panes open on an open pane whose subagent the engine has dropped writes that it ended, and keeps it', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+  seen.agents = []
+
+  expect(await panes($, 'open 1')).toBe('Its pane is already open.')
+  await outlast(clock)
+  expect(seen.logs.get(LOG)).toContain('✓ ended')
+  expect(seen.state.value.value.panes).toMatchObject([{ id: 'a1', status: 'ended', kept: true, told: true }])
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(0)
+})
+
+test('/panes remembers no more than 100 where nothing can be kept either', { options: { panes: 'off' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawnOnly($, 'n1')
+  await settle()
+  seen.stateMode = 'hang'
+  await report($, 'a1', 'completed')
+  await settle()
+  for (let i = 2; i <= 103; i++) {
+    await spawnOnly($, 'n' + i)
+    await report($, 'a' + i, 'completed')
+  }
+  await outlast(clock)
+
+  expect((await panes($)).split('\n').filter(row => /^\d+\. /.test(row)).length).toBe(100)
 })
 
 test('a log being set up as the session ends is removed, and gets no pane', async ($, on) => {

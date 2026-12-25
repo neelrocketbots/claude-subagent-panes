@@ -113,6 +113,8 @@ export const world = (
     // the session's agents as $.agent.list() answers them: a spawn adds one, its end marks it, and
     // the engine drops it 30 s later
     agents: [] as Array<Record<string, unknown>>,
+    // while set, it answers with what stood when asked, only once it settles
+    listGate: undefined as undefined | Promise<void>,
     // while set, it cannot say
     noList: false,
     // the slash commands registered, and what $.state holds of /panes on and off
@@ -514,8 +516,9 @@ export const world = (
   on('agent.list', () => {
     if (seen.noList) throw new Error('no list')
     drop()
+    const value = seen.agents
 
-    return { value: seen.agents }
+    return seen.listGate ? seen.listGate.then(() => ({ value })) : { value }
   })
   on('turn.complete', (_: unknown, e: any) => {
     if (seen.agents.some(one => one.id === e.agentId && one.teammateId)) setStatus(e.agentId, 'idle')
