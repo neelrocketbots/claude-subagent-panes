@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 
 import { whereText } from './register'
 
-type Mode = { hangOn?: string; noRoot?: boolean; cwd?: string; broken?: boolean; gone?: boolean; throws?: boolean | 'append'; hang?: boolean; sent?: unknown; tmuxPanes?: string }
+type Mode = { undrawn?: boolean; hangOn?: string; noRoot?: boolean; cwd?: string; broken?: boolean; gone?: boolean; throws?: boolean | 'append'; hang?: boolean; sent?: unknown; tmuxPanes?: string }
 
 // A world beneath the mod: the environment, a Rex that keeps the window's layout, a tmux and
 // an iTerm2 that answer what the mod runs, the log files, the inboxes people typed into, and
@@ -161,7 +161,7 @@ const world = (
     if (argv[1] === 'api') {
       // the session has a second window, which does not draw the session's pane
       const other = { window_id: 'window:other', layers: [{ layout: { rect: [0, 0, 1, 1], block_id: 'block:other' } }] }
-      out = { windows: [other, { window_id: 'window:w', layers: [{ kind: 'tiled', layout }] }] }
+      out = { windows: mode.undrawn ? [other] : [other, { window_id: 'window:w', layers: [{ kind: 'tiled', layout }] }] }
       if (seen.layoutGate) return seen.layoutGate.then(() => ok(JSON.stringify(out)))
     }
     if (argv[1] === 'split' && seen.failAnchors.delete(String(argv[3]))) return { value: { exitCode: 0, stdout: 'null', stderr: '' } }
@@ -187,7 +187,7 @@ const world = (
 
 const ROOT = '/plugins/sp'
 const HOME = { HOME: '/home/u' }
-const REX = { ...HOME, REX_BLOCK: 'block:me' }
+const REX = { ...HOME, REX_BLOCK: 'block:me', PATH: '/usr/bin:/bin' }
 const TMUX = { ...HOME, TMUX: '/x/tmux-1/default,1,0', TMUX_PANE: '%1' }
 const ITERM = { ...HOME, TERM_PROGRAM: 'iTerm.app', ITERM_SESSION_ID: 'w0t0p0:GUID-1' }
 // Panes open detached, in the queue: a test lets that run out before it looks.
@@ -1123,6 +1123,29 @@ test('Rex, the first pane is split at 40% and later ones at half', async ($, on)
   expect(made[0]?.slice(5, 7)).toEqual(['--ratio', '40'])
   expect(made[1]?.includes('--ratio')).toBe(false)
   expect(runs.some(argv => argv[0] === 'rex' && argv[2] === 'move')).toBe(false)
+})
+
+// The names --env carries to the viewer, in the split's order.
+const passed = (runs: string[][]) => {
+  const made = runs.find(argv => argv[0] === 'rex' && argv[1] === 'split') ?? []
+
+  return made.slice(0, made.indexOf('--')).filter((_, i, argv) => argv[i - 1] === '--env')
+}
+
+test('Rex, the viewer is given PATH and the pane variables that are set', async ($, on) => {
+  const { runs } = world(on, { ...REX, SUBAGENT_PANES_PASTE: '/bin/paste', SUBAGENT_PANES_IMAGES: 'off' })
+
+  await spawn($, 'one')
+
+  expect(passed(runs)).toEqual(['PATH', 'SUBAGENT_PANES_IMAGES', 'SUBAGENT_PANES_PASTE'])
+})
+
+test('Rex, a variable that is not set is not passed to the viewer', async ($, on) => {
+  const { runs } = world(on, { ...REX, SUBAGENT_PANES_PASTE: '/bin/paste' })
+
+  await spawn($, 'one')
+
+  expect(passed(runs)).toEqual(['PATH', 'SUBAGENT_PANES_PASTE'])
 })
 
 test('Rex, an opening is three calls', async ($, on) => {
@@ -2138,7 +2161,7 @@ test('a pane that cannot open says why in why.txt, which stays after the report'
   await settle()
 
   expect(seen.logs.get(WHY)).toContain('a1 (one): no pane')
-  expect(seen.logs.get(WHY)).toContain('rex api call exited 1')
+  expect(seen.logs.get(WHY)).toContain('rex session.view exited 1')
   expect(seen.logs.has(LOG)).toBe(false)
 })
 
@@ -2227,6 +2250,18 @@ test('an opening with no room says how big the session pane was in why.txt', asy
   expect(splits(seen.runs)).toEqual([])
   expect(seen.logs.get(WHY)).toContain('no room in the window')
   expect(seen.logs.get(WHY)).toContain('session pane 60x20')
+})
+
+test('a session pane no window of the view draws still says how big it was in why.txt', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX, { columns: 80, rows: 24, cell_width_px: 8, cell_height_px: 16, owner: null } as never, { undrawn: true })
+
+  await spawn($, 'one')
+  await clock.advance(0)
+  await settle()
+
+  expect(splits(seen.runs)).toEqual([])
+  expect(seen.logs.get(WHY)).toContain('session pane 80x24, not drawn by any Rex window')
 })
 
 test('a session pane no Rex window draws is named so in why.txt', async ($, on) => {

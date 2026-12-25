@@ -67,8 +67,7 @@ export const plan = (panes: Map<string, Cells>, cell: number, session: string, r
 // The same from Rex's window layout: shares of the window, and its size in cells.
 export const choosePlace = (view: View, size: Size, session: string, req: PanesOpen): PanesPlan | PanesFull | undefined => {
   if (!size?.columns || !size.rows) return undefined
-  const rects = new Map<string, Rect>()
-  for (const layer of view?.layers ?? []) if (layer.layout) leaves(layer.layout, rects)
+  const rects = rectsOf(view)
   const mine = rects.get(session)
   if (!mine) return undefined
   // The window in cells, and how much taller than wide a cell is drawn.
@@ -86,6 +85,14 @@ type Rect = [number, number, number, number] // x, y, width, height as shares of
 type Layout = { rect: Rect; block_id?: string; split?: { before: Layout; after: Layout } }
 type View = { layers?: { layout?: Layout }[] } | null | undefined
 type Size = { columns?: number; rows?: number; cell_width_px?: number; cell_height_px?: number } | null | undefined
+
+// Every block a window draws, and where.
+export const rectsOf = (view: View) => {
+  const rects = new Map<string, Rect>()
+  for (const layer of view?.layers ?? []) if (layer.layout) leaves(layer.layout, rects)
+
+  return rects
+}
 
 const leaves = (node: Layout, out: Map<string, Rect>) => {
   if (node.block_id) out.set(node.block_id, node.rect)

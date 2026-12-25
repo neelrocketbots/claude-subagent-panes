@@ -516,12 +516,22 @@ const track = async ($: EngineInterface, input: { agentId: string; title: string
   const home = await $.env.get('HOME')
   if (!home || (await $.env.get('SUBAGENT_PANES')) === 'off' || held.has(input.agentId)) return undefined
   const notes: string[] = []
+  // What a viewer started without a shell must be handed, of what is set here.
+  const viewerEnv: Record<string, string> = {}
+  for (const [name, value] of [
+    ['PATH', await $.env.get('PATH')],
+    ['SUBAGENT_PANES_IMAGES', await $.env.get('SUBAGENT_PANES_IMAGES')],
+    ['SUBAGENT_PANES_PASTE', await $.env.get('SUBAGENT_PANES_PASTE')],
+  ] as const) {
+    if (value !== undefined) viewerEnv[name] = value
+  }
   const terminal = detect(
     {
       TMUX_PANE: await $.env.get('TMUX_PANE'),
       ITERM_SESSION_ID: await $.env.get('ITERM_SESSION_ID'),
       TERM_PROGRAM: await $.env.get('TERM_PROGRAM'),
       REX_BLOCK: await $.env.get('REX_BLOCK'),
+      viewerEnv,
     },
     { ...sys, note: line => void notes.push(line) },
   )

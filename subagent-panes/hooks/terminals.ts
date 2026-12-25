@@ -1,4 +1,4 @@
-import { choosePlace, plan, type Cells, type PanesFull, type PanesOpen, type PanesPlace, type PanesPlan } from './layout'
+import { choosePlace, plan, rectsOf, type Cells, type PanesFull, type PanesOpen, type PanesPlace, type PanesPlan } from './layout'
 
 // What the terminals need from the engine: a process run with the 3000 ms limit every
 // terminal call carries.
@@ -126,19 +126,16 @@ const iterm = (sys: Sys, session: string): Terminal => ({
 // The session pane's size when Rex will not say it: the opening goes on rather than give up.
 const ASSUMED_SIZE = { columns: 160, rows: 48, cell_width_px: 7, cell_height_px: 14 }
 
-// Whether a layout node, or anything split under it, is the block.
-const draws = (node: any, block: string): boolean =>
-  node?.block_id === block || (!!node?.split && (draws(node.split.before, block) || draws(node.split.after, block)))
-
 // The window of `rex api call session.view` that draws the block: a session has several, and
 // one call reads them all.
 const windowOf = (view: any, block: string) =>
-  (view?.windows ?? []).find((w: any) => (w.layers ?? []).some((layer: any) => draws(layer.layout, block)))
+  (view?.windows ?? []).find((w: any) => rectsOf(w).has(block))
 
 // Each Rex command answers null when it fails or prints nothing; a failure is noted.
-const rex = (sys: Sys, session: string): Terminal => {
+const rex = (sys: Sys, session: string, viewerEnv: Record<string, string>): Terminal => {
   const call = async (...argv: string[]): Promise<any> => {
-    const what = 'rex ' + argv.slice(0, 2).join(' ')
+    // An api call is told by its method, such as session.view.
+    const what = 'rex ' + (argv[0] === 'api' ? argv.find(word => /^\w+\.\w+$/.test(word)) : argv.slice(0, 2).join(' '))
     try {
       const out = await sys.run(['rex', ...argv])
       if (out.exitCode !== 0) sys.note?.(what + ' exited ' + out.exitCode)
@@ -162,21 +159,23 @@ const rex = (sys: Sys, session: string): Terminal => {
         sys.note?.('size assumed ' + ASSUMED_SIZE.columns + 'x' + ASSUMED_SIZE.rows)
         size = ASSUMED_SIZE
       }
-      const window = windowOf(view, session)
-      if (!window) return undefined
+      if (!view) return undefined
 
-      const place = choosePlace(window, size, session, req)
+      // No window draws the block: choosePlace finds no place in none, and the note says so.
+      const place = choosePlace(windowOf(view, session), size, session, req)
       // No place: say how big the session pane was, and whether any Rex window draws it.
       if (!place || place === 'full') sys.note?.('session pane ' + size.columns + 'x' + size.rows + (size.owner === null ? ', not drawn by any Rex window' : ''))
 
       return place
     },
-    // The viewer is started without a shell, so with the Rex server's environment: --env PATH
-    // copies the PATH of this process, where perl, git and the clipboard tools are found.
+    // The viewer is started without a shell, so with the Rex server's environment: --env NAME
+    // copies a variable of this process, such as the PATH where perl, git and the clipboard
+    // tools are found.
     split: async (place, label, argv) => {
       const made = await call(
         'split', '-b', place.anchor, '--split=' + place.split, ...(place.share ? ['--ratio', String(place.share)] : []),
-        '--label', label, '--focus=false', '--shell=none', '--env', 'PATH', '--json', '--', ...argv,
+        '--label', label, '--focus=false', '--shell=none', ...Object.keys(viewerEnv).flatMap(name => ['--env', name]),
+        '--json', '--', ...argv,
       )
 
       return (made?.block_ids ?? [])[0] || undefined
@@ -187,14 +186,21 @@ const rex = (sys: Sys, session: string): Terminal => {
   }
 }
 
-export type TerminalEnv = { TMUX_PANE?: string; ITERM_SESSION_ID?: string; TERM_PROGRAM?: string; REX_BLOCK?: string }
+export type TerminalEnv = {
+  TMUX_PANE?: string
+  ITERM_SESSION_ID?: string
+  TERM_PROGRAM?: string
+  REX_BLOCK?: string
+  // The variables a Rex viewer is handed, those of them that are set.
+  viewerEnv?: Record<string, string>
+}
 
 // The terminal the session runs in, innermost first: tmux, then iTerm2, then Rex.
 // Outside all three: nothing.
 export const detect = (env: TerminalEnv, sys: Sys): Terminal | undefined => {
   if (env.TMUX_PANE) return tmux(sys, env.TMUX_PANE)
   if (env.ITERM_SESSION_ID && env.TERM_PROGRAM === 'iTerm.app') return iterm(sys, env.ITERM_SESSION_ID)
-  if (env.REX_BLOCK) return rex(sys, env.REX_BLOCK)
+  if (env.REX_BLOCK) return rex(sys, env.REX_BLOCK, env.viewerEnv ?? {})
 
   return undefined
 }
