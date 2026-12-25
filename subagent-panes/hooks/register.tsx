@@ -24,6 +24,13 @@ const SEND_LIMIT_MS = 3000
 // Removes the log and inbox files, and the pasted images, in the session's folder that no tracked pane owns.
 const LEFTOVERS =
   'cd "$1" 2>/dev/null || exit 0; shift; for f in *.log *.in *.png; do [ -e "$f" ] || continue; k=0; for n in "$@"; do case "$f" in "$n".*) k=1;; esac; done; [ $k = 0 ] && rm -f "$f"; done; exit 0'
+// Every session's folder is under this one, in HOME.
+const CACHE = '/.cache/claude-subagent-panes'
+// Run on that folder: removes what is older than 14 days in a session's folder (why.txt outlives its session, and a
+// crash leaves logs), the folders that emptied, and any left empty for over an hour (a new session's is empty for a
+// moment). A removal makes a folder new again, so the first kind go at once. No link is followed.
+export const SWEEP =
+  'find "$1" -mindepth 2 -maxdepth 2 -type f -mtime +14 -delete -print 2>/dev/null | while IFS= read -r f; do rmdir "${f%/*}" 2>/dev/null; done; find "$1" -mindepth 1 -maxdepth 1 -type d -empty -mmin +60 -delete 2>/dev/null; exit 0'
 const MAX_LINE = 240
 const MAX_REPLY_LINES = 12
 const MAX_REPLY_CHARS = 1200
@@ -210,8 +217,11 @@ export const hasOwnPane = (a: { agentId?: string; teammateId?: string }) => a.te
 const held = new Map<string, Pane>()
 // Panes open one at a time, in spawn order, detached: no spawn waits for a terminal.
 let placing: Promise<unknown> = Promise.resolve()
-// Each session folder's preparation (made private, swept of leftovers), once, shared by every spawn.
-const prepared = new Map<string, Promise<void>>()
+// Each session folder's preparation (swept of leftovers), once, shared by every spawn: whether what a
+// reload left had been taken up, without which nothing is swept.
+const prepared = new Map<string, Promise<boolean>>()
+// The session folders whose spawn has started the sweep of old ones.
+const swept = new Set<string>()
 // The opening in the queue now, and whether the session is ending: nothing opens once it is.
 let current: Promise<unknown> | undefined
 let ending = false
@@ -693,31 +703,39 @@ const setUp = async ($: EngineInterface, input: Spawned): Promise<Pane | undefin
   const notes: string[] = []
   const terminal = isOff || held.has(input.agentId) ? undefined : detected(notes)
   if (!terminal) return undefined
-  const dir = home + '/.cache/claude-subagent-panes/' + (await $.session.id())
+  const dir = home + CACHE + '/' + (await $.session.id())
   const log = dir + '/' + input.agentId + '.log'
   const inbox = dir + '/' + input.agentId + '.in'
+  // Before every log: the end of a session, or another's sweep, may have removed the folder.
+  // Only the person may read what the subagents did.
+  await sys.run(['/bin/mkdir', '-p', '-m', '700', dir])
   // Every spawn waits for this before writing its header, so the sweep cannot take a header
   // written by a spawn at the same moment.
   let ready = prepared.get(dir)
   if (!ready) {
     ready = (async () => {
-      // Only the person may read what the subagents did.
-      await sys.run(['/bin/mkdir', '-p', '-m', '700', dir])
       // Files of agents the mod does not follow, as a crash leaves them. Those a reload left are
       // taken up first; where that has not come to an end, nothing is swept.
-      if (!(await caughtUp($))) return
+      if (!(await caughtUp($))) return false
       const keep = [...held.values()].map(p => p.log.slice(dir.length + 1, -'.log'.length))
       await sys.run(['/bin/sh', '-c', LEFTOVERS, 'sh', dir, ...keep]).catch(() => undefined)
+
+      return true
     })()
     prepared.set(dir, ready)
     ready.catch(() => prepared.delete(dir))
   }
-  await ready
+  const adoptedFirst = await ready
   const title = oneLine(input.title) || 'subagent'
   const root = await $.session.cwd().catch(() => '')
   // The files of its last pane (a teammate's) have the same names: they go first.
   await chains.get(input.agentId)
   await $.fs.write(log, title + '\n' + oneLine(short(input.model)) + '\n' + promptBlock(input.prompt, { root, home }))
+  // Other sessions' folders, once this one holds a log and so is not taken for empty. Nothing waits.
+  if (adoptedFirst && !swept.has(dir)) {
+    swept.add(dir)
+    void sys.run(['/bin/sh', '-c', SWEEP, 'sh', home + CACHE]).catch(() => undefined)
+  }
   const agent: Pane = {
     id: input.agentId, title, terminal, spawnedAt: input.spawnedAt, log, inbox, handled: 0,
     root, home, lastText: '', tail: '', running: 0, groups: 0, tokens: 0, out: 0, name: input.name, spawn: input, after: input.after, notes, queued: [], typed: 0, images: [],
@@ -1592,6 +1610,9 @@ export const register: Register = (on, options) => {
         removeFiles($, pane, pane.pane && (pane.terminal.drawn || pane.kept || (pane.status ?? 'stopped') !== 'failed') ? pane.terminal.close(pane.pane) : undefined),
       ),
     ]).catch(() => undefined)
+    // The folder of the session that ended goes if nothing is left in it: rmdir leaves one with why.txt.
+    const home = await $.env.get('HOME').catch(() => undefined)
+    if (home) await sysOf($).run(['/bin/rmdir', home + CACHE + '/' + e.sessionId]).catch(() => undefined)
     // Whether the engine starts the kept values over for the next session is its own affair.
     version = undefined
 

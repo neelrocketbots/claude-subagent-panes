@@ -122,7 +122,7 @@ A reopened pane of a finished subagent shows its replies from its transcript and
 
 ## Troubleshooting
 
-When a pane does not open, the reason is in `~/.cache/claude-subagent-panes/<session id>/why.txt`: one line per opening, with the terminal calls that failed. Logs live in the same folder and are removed when the session ends.
+When a pane does not open, the reason is in `~/.cache/claude-subagent-panes/<session id>/why.txt`: one line per opening, with the terminal calls that failed. Logs live in the same folder and are removed when the session ends; `why.txt` stays. Files older than 14 days, `why.txt` among them, are removed when a session next starts its first subagent, and so are folders left empty for an hour.
 
 ## Development
 

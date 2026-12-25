@@ -1,7 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 
 import { floatBounds } from './layout'
-import { whereText } from './register'
+import { SWEEP, whereText } from './register'
 import { detect } from './terminals'
 import { agentFiles, closed, closedLine, DIR, HOME, INBOX, inboxOf, ITERM, LOG, report, REX, ROOT, settle, spawn, spawnOnly, splits, TMUX, world } from './world'
 
@@ -3634,4 +3634,70 @@ test('a teammate woken with panes off gets a fresh pane for one the person asked
   expect(splits(seen.runs).length).toBe(2)
   expect(seen.logs.get(LOG)).toContain('┃ again')
   expect(seen.state.value.value.panes).toMatchObject([{ id: 'a1', asked: true }])
+})
+
+const CACHE = DIR.slice(0, DIR.lastIndexOf('/s1/'))
+const sweeps = (runs: string[][]) => runs.filter(argv => argv[2] === SWEEP)
+const made = (runs: string[][]) => runs.filter(argv => argv.join(' ') === '/bin/mkdir -p -m 700 ' + DIR.slice(0, -1)).length
+
+test('old session folders are swept once a session, after the folder is prepared, and no spawn waits for it', async ($, on) => {
+  mock.clock(on)
+  const { runs } = world(on, REX, undefined, { stuck: '-mtime' })
+
+  await spawn($, 'one')
+  await spawn($, 'two')
+
+  expect(sweeps(runs)).toEqual([['/bin/sh', '-c', SWEEP, 'sh', CACHE]])
+  expect(runs.findIndex(argv => argv[0] === '/bin/mkdir')).toBeLessThan(runs.findIndex(argv => argv[2] === SWEEP))
+  expect(splits(runs).length).toBe(2)
+})
+
+test('the session folder is made again before each log, in case a sweep or an end took it', async ($, on) => {
+  const { runs } = world(on, REX)
+
+  await spawn($, 'one')
+  expect(made(runs)).toBe(1)
+  await spawn($, 'two')
+
+  expect(made(runs)).toBe(2)
+})
+
+test('a sweep waits for what a reload left to be taken up', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  let release = () => {}
+  seen.stateGate = new Promise<void>(resolve => { release = resolve })
+
+  const spawned = spawnOnly($, 'one')
+  await settle()
+  expect(sweeps(seen.runs)).toEqual([])
+  release()
+  await spawned
+  await settle()
+
+  expect(sweeps(seen.runs).length).toBe(1)
+})
+
+test('the end removes the folder of the session that ended, after its files', async ($, on) => {
+  mock.clock(on)
+  const { runs } = world(on, REX)
+  await spawn($, 'one')
+
+  // after a /clear the session's id is another by now
+  await $.session.end({ reason: 'clear', sessionId: 's0' } as never)
+
+  const rmdirs = runs.filter(argv => argv[0] === '/bin/rmdir')
+  expect(rmdirs).toEqual([['/bin/rmdir', CACHE + '/s0']])
+  expect(runs.findIndex(argv => argv[0] === '/bin/rm')).toBeLessThan(runs.findIndex(argv => argv[0] === '/bin/rmdir'))
+})
+
+test('a folder that cannot be removed fails nothing at the end', async ($, on) => {
+  mock.clock(on)
+  const { runs } = world(on, REX, undefined, { fails: '/bin/rmdir' })
+  await spawn($, 'one')
+
+  await $.session.end({ reason: 'exit', sessionId: 's1' } as never)
+
+  expect(runs.some(argv => argv[0] === '/bin/rmdir')).toBe(true)
+  expect(closed(runs, 'rex block close block:n1')).toBe(1)
 })
