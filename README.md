@@ -20,6 +20,8 @@ Works in tmux, iTerm2 and Rex; nested, the innermost wins. Anywhere else the mod
 
 Only Rex has been run for real. tmux and iTerm2 have run against fakes, and tmux below 3.0 has not been tried.
 
+In Rex the pane's viewer is started without a shell, so your shell's startup files do not run for it. It is given Claude Code's `PATH`, so it finds `perl`, `git` and the clipboard tools where the session does.
+
 ## Layout
 
 - The first pane takes 40% of the session's pane: to the right if that pane is wide, else below. iTerm2 cannot size panes.

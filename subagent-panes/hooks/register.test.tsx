@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 
 import { whereText } from './register'
 
-type Mode = { moveFails?: boolean; hangOn?: string; noRoot?: boolean; cwd?: string; broken?: boolean; gone?: boolean; throws?: boolean | 'append'; hang?: boolean; sent?: unknown; tmuxPanes?: string }
+type Mode = { hangOn?: string; noRoot?: boolean; cwd?: string; broken?: boolean; gone?: boolean; throws?: boolean | 'append'; hang?: boolean; sent?: unknown; tmuxPanes?: string }
 
 // A world beneath the mod: the environment, a Rex that keeps the window's layout, a tmux and
 // an iTerm2 that answer what the mod runs, the log files, the inboxes people typed into, and
@@ -25,8 +25,10 @@ const world = (
     answer: undefined as undefined | ((e: any) => unknown),
     // anchors whose next split fails once (the pane is gone)
     failAnchors: new Set<string>(),
-    // while set, reading the window's layout answers only once it settles
+    // while set, reading the session's layout answers only once it settles
     layoutGate: undefined as undefined | Promise<void>,
+    // while set, the size call answers only once it settles
+    sizeGate: undefined as undefined | Promise<void>,
     // while set, a turn step ends only once it settles
     stepGate: undefined as undefined | Promise<void>,
     // while set, osascript answers only once it settles
@@ -143,7 +145,8 @@ const world = (
     }
     if (argv[0] !== 'rex') return ok()
     if (mode.broken || (mode.gone && argv[2] === 'close')) return { value: { exitCode: 1, stdout: '', stderr: 'no such block' } }
-    if (mode.moveFails && argv[1] === 'block' && argv[2] === 'move') return { value: { exitCode: 1, stdout: '', stderr: 'cannot move' } }
+    // an opening reads the session's view, and sizes the pane in the split itself
+    if (['block ls', 'window inspect', 'block move'].includes(argv[1] + ' ' + argv[2])) return { value: { exitCode: 1, stdout: '', stderr: 'not asked of Rex' } }
     let out: unknown = null
     // the session's own pane shrinks as the window is split
     if (argv[1] === 'block' && argv[2] === 'call' && seen.sizeRefusals > 0) {
@@ -153,15 +156,18 @@ const world = (
     if (argv[1] === 'block' && argv[2] === 'call') {
       const [, , w, h] = find(layout, 'block:me') as [number, number, number, number]
       out = { ...size, columns: size.columns * w, rows: size.rows * h }
+      if (seen.sizeGate) return seen.sizeGate.then(() => ok(JSON.stringify(out)))
     }
-    if (argv[1] === 'block' && argv[2] === 'ls') out = { blocks: [{ block_id: 'block:me', window_id: 'window:w' }] }
-    if (argv[1] === 'window') {
-      out = { layers: [{ layout }] }
+    if (argv[1] === 'api') {
+      // the session has a second window, which does not draw the session's pane
+      const other = { window_id: 'window:other', layers: [{ layout: { rect: [0, 0, 1, 1], block_id: 'block:other' } }] }
+      out = { windows: [other, { window_id: 'window:w', layers: [{ kind: 'tiled', layout }] }] }
       if (seen.layoutGate) return seen.layoutGate.then(() => ok(JSON.stringify(out)))
     }
     if (argv[1] === 'split' && seen.failAnchors.delete(String(argv[3]))) return { value: { exitCode: 0, stdout: 'null', stderr: '' } }
     if (argv[1] === 'split') {
       const fresh = 'block:n' + ++made
+      // halves whatever --ratio says: the tests that read places are about which pane is split
       layout = split(layout, String(argv[3]), String(argv[4]).replace('--split=', ''), fresh)
       out = { block_ids: [fresh] }
     }
@@ -214,8 +220,9 @@ test('in Rex, a subagent gets a pane beside the session and its calls are logged
   await clock.advance(0)
 
   const split = runs.find(argv => argv[0] === 'rex' && argv[1] === 'split')
-  expect(split?.slice(0, 11)).toEqual([
-    'rex', 'split', '-b', 'block:me', '--split=right', '--label', 'agent:Review totals.js', '--focus=false', '--json', '--', '/bin/sh',
+  expect(split?.slice(0, 16)).toEqual([
+    'rex', 'split', '-b', 'block:me', '--split=right', '--ratio', '40', '--label', 'agent:Review totals.js', '--focus=false',
+    '--shell=none', '--env', 'PATH', '--json', '--', '/bin/sh',
   ])
   expect(split?.slice(-5)).toEqual(['sh', ROOT + '/bin/pane.pl', LOG, INBOX, ''])
   expect(logs.get(LOG)).toBe('Review totals.js\nhaiku-5-5\n\n⏺ Bash(node --test)\n')
@@ -1106,27 +1113,40 @@ test('a log line is cut on a whole character', { options: { detail: 'full' } }, 
   expect((seen.logs.get(LOG) as string).split('\n').at(-3)).toBe('> ' + '😀'.repeat(237) + '…')
 })
 
-const move = (runs: string[][]) => runs.filter(argv => argv[0] === 'rex' && argv[2] === 'move').map(argv => argv.slice(3).join(' '))
-
-test('Rex, the first pane takes 40% of the session pane: the split is then moved to that ratio, and later panes are not', async ($, on) => {
+test('Rex, the first pane is split at 40% and later ones at half', async ($, on) => {
   const { runs } = world(on, REX)
 
   await spawn($, 'one')
   await spawn($, 'two')
 
-  expect(move(runs)).toEqual(['block:n1 right block:me --ratio 40'])
+  const made = runs.filter(argv => argv[0] === 'rex' && argv[1] === 'split')
+  expect(made[0]?.slice(5, 7)).toEqual(['--ratio', '40'])
+  expect(made[1]?.includes('--ratio')).toBe(false)
+  expect(runs.some(argv => argv[0] === 'rex' && argv[2] === 'move')).toBe(false)
 })
 
-test('Rex, a move that fails keeps the pane at half', async ($, on) => {
-  const clock = mock.clock(on)
-  const seen = world(on, REX, undefined, { moveFails: true })
+test('Rex, an opening is three calls', async ($, on) => {
+  const seen = world(on, REX)
+  let release = () => {}
+  seen.sizeGate = new Promise<void>(resolve => { release = resolve })
+  const asked = () => seen.runs.filter(argv => argv[0] === 'rex').map(argv => argv.slice(0, argv[1] === 'split' ? 2 : undefined).join(' '))
 
   await spawn($, 'one')
-  await report($, 'a1', 'completed', 'done')
-  await clock.advance(0)
+  // the size and the view are asked together: the view does not wait for the size
+  expect(asked()).toEqual(['rex block call -b block:me size', 'rex api call -s block:me session.view'])
+  release()
+  await settle()
 
-  expect(move(seen.runs).length).toBe(1)
-  expect(seen.logs.get(LOG)).toContain('✓ completed')
+  expect(asked()).toEqual(['rex block call -b block:me size', 'rex api call -s block:me session.view', 'rex split'])
+})
+
+test('Rex, the session in the second window is found there', async ($, on) => {
+  const { runs } = world(on, REX)
+
+  await spawn($, 'one')
+
+  // the fake's first window does not draw the session's pane
+  expect(splits(runs)).toEqual(['block:me --split=right'])
 })
 
 test('tmux, the first pane takes 40% and the next ones half', async ($, on) => {
@@ -1425,7 +1445,7 @@ test('iTerm2: panes that finished after the spawn are open panes, so the next on
 
 // A window with room for four readable panes: 200 x 25 cells, each split in half down to 50 x 12.
 const FOUR = { columns: 200, rows: 25, cell_width_px: 8, cell_height_px: 16 }
-const labels = (runs: string[][]) => runs.filter(argv => argv[0] === 'rex' && argv[1] === 'split').map(argv => argv[6])
+const labels = (runs: string[][]) => runs.filter(argv => argv[0] === 'rex' && argv[1] === 'split').map(argv => argv[argv.indexOf('--label') + 1])
 const rexCalls = (runs: string[][]) => runs.filter(argv => argv[0] === 'rex').length
 
 test('a full window, one pane finished after the spawn: the extra pane takes its slot', async ($, on) => {
@@ -2118,7 +2138,7 @@ test('a pane that cannot open says why in why.txt, which stays after the report'
   await settle()
 
   expect(seen.logs.get(WHY)).toContain('a1 (one): no pane')
-  expect(seen.logs.get(WHY)).toContain('rex block ls exited 1')
+  expect(seen.logs.get(WHY)).toContain('rex api call exited 1')
   expect(seen.logs.has(LOG)).toBe(false)
 })
 

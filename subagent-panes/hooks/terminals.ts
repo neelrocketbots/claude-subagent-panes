@@ -126,6 +126,15 @@ const iterm = (sys: Sys, session: string): Terminal => ({
 // The session pane's size when Rex will not say it: the opening goes on rather than give up.
 const ASSUMED_SIZE = { columns: 160, rows: 48, cell_width_px: 7, cell_height_px: 14 }
 
+// Whether a layout node, or anything split under it, is the block.
+const draws = (node: any, block: string): boolean =>
+  node?.block_id === block || (!!node?.split && (draws(node.split.before, block) || draws(node.split.after, block)))
+
+// The window of `rex api call session.view` that draws the block: a session has several, and
+// one call reads them all.
+const windowOf = (view: any, block: string) =>
+  (view?.windows ?? []).find((w: any) => (w.layers ?? []).some((layer: any) => draws(layer.layout, block)))
+
 // Each Rex command answers null when it fails or prints nothing; a failure is noted.
 const rex = (sys: Sys, session: string): Terminal => {
   const call = async (...argv: string[]): Promise<any> => {
@@ -145,35 +154,32 @@ const rex = (sys: Sys, session: string): Terminal => {
   return {
     place: async req => {
       // Asked twice: a refusal or a hiccup must not cost the pane.
-      let size = (await call('block', 'call', '-b', session, 'size')) ?? (await call('block', 'call', '-b', session, 'size'))
+      const askSize = async () => (await call('block', 'call', '-b', session, 'size')) ?? (await call('block', 'call', '-b', session, 'size'))
+      // Neither waits for the other: the opening has a time limit. The view takes the block for -s,
+      // and with it finds a session other than the caller's own.
+      let [size, view] = await Promise.all([askSize(), call('api', 'call', '-s', session, 'session.view')])
       if (!size?.columns || !size.rows) {
         sys.note?.('size assumed ' + ASSUMED_SIZE.columns + 'x' + ASSUMED_SIZE.rows)
         size = ASSUMED_SIZE
       }
-      const listed = await call('block', 'ls', '--json')
-      const windowId = (listed?.blocks ?? []).find((b: any) => b.block_id === session)?.window_id
-      if (!windowId) return undefined
+      const window = windowOf(view, session)
+      if (!window) return undefined
 
-      const place = choosePlace(await call('window', 'inspect', windowId, '--json'), size, session, req)
+      const place = choosePlace(window, size, session, req)
       // No place: say how big the session pane was, and whether any Rex window draws it.
       if (!place || place === 'full') sys.note?.('session pane ' + size.columns + 'x' + size.rows + (size.owner === null ? ', not drawn by any Rex window' : ''))
 
       return place
     },
+    // The viewer is started without a shell, so with the Rex server's environment: --env PATH
+    // copies the PATH of this process, where perl, git and the clipboard tools are found.
     split: async (place, label, argv) => {
       const made = await call(
-        'split', '-b', place.anchor, '--split=' + place.split, '--label', label, '--focus=false', '--json', '--', ...argv,
+        'split', '-b', place.anchor, '--split=' + place.split, ...(place.share ? ['--ratio', String(place.share)] : []),
+        '--label', label, '--focus=false', '--shell=none', '--env', 'PATH', '--json', '--', ...argv,
       )
 
-      const pane: string | undefined = (made?.block_ids ?? [])[0] || undefined
-      // rex split ignores --ratio: the move sizes the new pane. If it fails the pane stays at half.
-      if (pane && place.share) {
-        await sys
-          .run(['rex', 'block', 'move', pane, place.split, session, '--ratio', String(place.share)])
-          .catch(() => undefined)
-      }
-
-      return pane
+      return (made?.block_ids ?? [])[0] || undefined
     },
     close: async pane => {
       await call('block', 'close', pane)
