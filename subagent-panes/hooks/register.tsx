@@ -1,7 +1,7 @@
 import type { AgentStatus, EngineInterface, Register } from 'claude-code'
 
 import type { Spawned, Status, StoredPane, Typed } from '../types'
-import { fromStored, panes as kept, SHAPE, toStored } from './stored'
+import { fromStored, toStored, unwrap, wrap } from './stored'
 import { lines as readLines, type Lines } from './stream'
 import { detect, type PanesLayout, type Sys, type Terminal } from './terminals'
 
@@ -240,11 +240,12 @@ const sysOf = ($: EngineInterface): Sys => ({
   run: (argv, stdin) => $.process.run(argv, stdin === undefined ? LIMIT : { stdin, ...LIMIT }),
 })
 
-// Where the followed agents are kept. The same as the atom's own reference, spelled out here
-// because the engine wants the name literal beside the call.
+// Where the followed agents are kept.
 const KEPT = { plugin: 'subagent-panes', key: 'panes' } as const
 // Whether what an earlier copy of the mod kept has been taken up: nothing is written over it before.
 let adopted = false
+// This copy's number: the time it was loaded, or more, so a later copy's is higher (claim).
+let copy = Date.now()
 // The version the last write left. Each write is made only while it stands: a reload can leave this
 // copy running to the end of a hook in progress, and the copy that took over has written since.
 let version: number | undefined
@@ -254,34 +255,41 @@ let nextSave: Promise<boolean> | undefined
 
 // Keeps the followed agents for the copy of the mod a reload starts: one write at a time, each of
 // what stands as it begins, so calls that come meanwhile share the next. Answers false only when
-// another copy has taken over; a write that fails changes nothing else.
+// a later copy has taken over; a write that fails changes nothing else.
 const save = ($: EngineInterface): Promise<boolean> => {
   if (!adopted) return Promise.resolve(true)
   if (nextSave) return nextSave
   const mine = saving.then(async () => {
     nextSave = undefined
     if (superseded) return false
+    const at = version
+    // Until a write answers: one that does not may still land, so the next asks for no version.
+    version = undefined
     try {
       // An idle teammate whose pane has closed has no files, but a message may still wake it.
       const closed = [...resting.values()].filter(pane => !held.has(pane.id)).map(pane => ({ ...pane, pane: undefined, gaveUp: true }))
-      const value = { shape: SHAPE, value: [...held.values(), ...closed].map(toStored) }
-      const at = version
-      const done = await within($, LIMIT.timeoutMs, $.state.set(KEPT, value, at === undefined ? {} : { ifVersion: at }))
-      // No answer: it may have landed or not, so the next write asks for no version.
+      const value = wrap({ copy, panes: [...held.values(), ...closed].map(toStored) })
+      let done = await within($, LIMIT.timeoutMs, $.state.set(KEPT, value, at === undefined ? {} : { ifVersion: at }))
+      if (done && !done.isSet) {
+        // Another write came first. A later copy's (one of another shape is a copy's from after an
+        // update) ends this one; else it was an earlier copy's, a late one of this copy's own, or
+        // the value was started over, and this write goes over it.
+        const found = (await within($, LIMIT.timeoutMs, $.state.get(KEPT)))?.value
+        if (found && (unwrap(found)?.copy ?? Infinity) > copy) {
+          superseded = true
+          // Nor does this copy open anything more.
+          ending = true
+
+          return false
+        }
+        done = await within($, LIMIT.timeoutMs, $.state.set(KEPT, value))
+      }
       version = done?.version
-      if (!done || done.isSet) return true
-      // A version below the last one is a value started over, not another copy's.
-      if (at === undefined || done.version < at) return true
-      superseded = true
-      // Nor does this copy open anything more.
-      ending = true
-
-      return false
     } catch {
-      version = undefined
-
-      return true
+      // What the engine did not keep, a reload does not find.
     }
+
+    return true
   })
   nextSave = mine
   saving = mine
@@ -910,20 +918,25 @@ const closeAgent = async ($: EngineInterface, agentId: string) => {
   kick($)
 }
 
-// The agent has finished: what is left to show of it, how it ended, and its 20 s.
-const finish = ($: EngineInterface, agentId: string, status: Status, text: string) =>
+// The agent has finished (or a teammate gone idle, whose `only` this pane is): what is left to
+// show of it, how it ended, and its 20 s.
+const finish = ($: EngineInterface, agentId: string, status: Status, text: string, only?: Pane) =>
   later(agentId, async () => {
     // An agent the mod does not follow has nothing to show or to close.
     const pane = held.get(agentId)
-    if (!pane) return
+    if (!pane || (only && pane !== only)) return
     // The last thing it said, so the report below is not shown a second time.
     await pull($, agentId).catch(() => undefined)
     await tokens($, [pane], true).catch(() => undefined)
-    // What it never read says so, in place of its (queued).
-    for (const typed of pane.queued.splice(0)) if (typed.shown) await mark($, pane, GROUP + typed.id + ' ', UNREAD)
+    // A later copy of the mod writes the rest.
+    if (!(await save($))) return
+    // What it never read says so, in place of its (queued). An idle teammate may read it yet.
+    if (status !== 'idle') for (const typed of pane.queued.splice(0)) if (typed.shown) await mark($, pane, GROUP + typed.id + ' ', UNREAD)
     const said = text.trim()
     const same = pane.lastText !== '' && pane.lastText === said
     await append($, agentId, '\n' + (status === 'failed' ? '✗ ' : '✓ ') + status + (same || said === '' ? '' : '\n\n' + clip(text)))
+    pane.told = true
+    void save($)
     // Left open long enough to read, then closed (a pane not yet open starts the 20 s when it opens).
     armClose($, pane)
     // A pane that could not be opened leaves no log behind.
@@ -933,8 +946,8 @@ const finish = ($: EngineInterface, agentId: string, status: Status, text: strin
 // How an agent the engine lists as ended would have reported.
 const ENDED: Partial<Record<AgentStatus, Status>> = { completed: 'completed', failed: 'failed', killed: 'stopped' }
 
-// Reads what an earlier copy of the mod kept, and writes it back: from then on that copy's own
-// writes are refused, and it leaves the agents to this one.
+// Reads what an earlier copy of the mod kept, and writes it back under this copy's number: from
+// then on that copy's own writes are refused, and it leaves the agents to this one.
 const claim = async ($: EngineInterface): Promise<StoredPane[]> => {
   let found: StoredPane[] = []
   for (let tries = 0; tries < 3; tries++) {
@@ -945,8 +958,11 @@ const claim = async ($: EngineInterface): Promise<StoredPane[]> => {
 
       return []
     }
-    found = got.value.shape === SHAPE ? got.value.value : kept.initial
-    const done = await within($, LIMIT.timeoutMs, $.state.set(KEPT, { shape: SHAPE, value: found }, { ifVersion: got.version })).catch(() => undefined)
+    const before = unwrap(got.value)
+    found = before?.panes ?? []
+    // Above it even where the clock was set back.
+    copy = Math.max(copy, (before?.copy ?? 0) + 1)
+    const done = await within($, LIMIT.timeoutMs, $.state.set(KEPT, wrap({ copy, panes: found }), { ifVersion: got.version })).catch(() => undefined)
     version = done?.isSet ? done.version : undefined
     if (!done || done.isSet) break
   }
@@ -975,25 +991,27 @@ const adopt = async ($: EngineInterface) => {
       continue
     }
     const agent = Object.assign(fromStored(one, terminal), { notes })
+    // It had finished and has no pane to come.
+    const over = agent.status !== undefined && agent.gaveUp
+    // Its report, or the end of a teammate's turn, came to neither copy.
+    if (agent.status === undefined && info) {
+      agent.status = info.status === 'idle' && agent.spawn.teammate ? 'idle' : ENDED[info.status]
+      if (agent.status !== undefined && agent.status !== 'failed') agent.doneAt = ++clockSeq
+    }
     // The next message wakes it into a fresh pane, whether or not this one is still open then.
     if (agent.status === 'idle') resting.set(agent.id, agent)
-    // It had finished and has no pane to come.
-    if (agent.status !== undefined && agent.gaveUp) {
+    if (over) {
       void removeFiles($, agent)
       continue
     }
     held.set(agent.id, agent)
-    // Its report came to neither copy.
-    const ended = agent.status === undefined && info ? ENDED[info.status] : undefined
-    if (ended) {
-      agent.status = ended
-      if (ended !== 'failed') agent.doneAt = ++clockSeq
-      finish($, agent.id, ended, '')
-    }
+    // The report's text went with the copy that heard it; what the agent said last is read again.
+    const untold = agent.status !== undefined && !agent.told
+    if (agent.status !== undefined && untold) finish($, agent.id, agent.status, '')
     if (agent.pane) {
       heedClosings($, terminal)
       listen($, agent)
-      if (!ended) armClose($, agent)
+      if (!untold) armClose($, agent)
     } else if (!agent.gaveUp) queue($, Promise.resolve(agent))
   }
   if (held.size) startPoller($)
@@ -1157,6 +1175,7 @@ export const register: Register = (on, options) => {
     const mine = held.get(agentId)
     if (mine) {
       mine.status = status
+      mine.told = false
       if (status !== 'failed') mine.doneAt = ++clockSeq
       // A finished pane is a slot for the openings that wait.
       if (mine.pane) kick($)
@@ -1196,14 +1215,7 @@ export const register: Register = (on, options) => {
       pane.doneAt = ++clockSeq
       void save($)
       if (pane.pane) kick($)
-      later(agentId, async () => {
-        if (held.get(agentId) !== pane) return
-        await pull($, agentId).catch(() => undefined)
-        await tokens($, [pane], true).catch(() => undefined)
-        await append($, agentId, '\n✓ idle')
-        armClose($, pane)
-        if (pane.gaveUp) giveUp($, pane)
-      })
+      finish($, agentId, 'idle', '', pane)
     }
 
     return done

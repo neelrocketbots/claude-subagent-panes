@@ -5,7 +5,7 @@ import { fromStored, toStored } from './stored'
 
 const terminal = { place: async () => undefined, split: async () => undefined, close: async () => {} }
 const full: StoredPane = {
-  id: 'a1', title: 'one', pane: 'block:n1', spawnedAt: 3, status: 'idle', gaveUp: true, log: '/d/a1.log', inbox: '/d/a1.in', handled: 2,
+  id: 'a1', title: 'one', pane: 'block:n1', spawnedAt: 3, status: 'idle', gaveUp: true, told: true, log: '/d/a1.log', inbox: '/d/a1.in', handled: 2,
   root: '/work/proj', home: '/home/u', after: 'u7', lastText: 'done', doneAt: 4, groups: 5, tokens: 6, out: 7, name: 'probe',
   spawn: { agentId: 'a1', title: 'one', model: 'm', prompt: '', name: 'probe', spawnedAt: 3, teammate: true },
   queued: [{ id: 'm1', text: 'hi', shown: true }], typed: 1, images: ['/d/a1.img1.png'], where: 'src',

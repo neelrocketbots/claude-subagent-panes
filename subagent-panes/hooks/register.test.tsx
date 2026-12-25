@@ -2688,7 +2688,7 @@ const kept = (over: Record<string, unknown> = {}) => ({
   ...over,
 })
 const reloaded = (seen: ReturnType<typeof world>, ...stored: any[]) => {
-  seen.state = { value: { shape: 'panes-1', value: stored }, version: 7 }
+  seen.state = { value: { shape: 'panes-1', value: { copy: 1, panes: stored } }, version: 7 }
   for (const one of stored) seen.logs.set(one.log, one.title + '\n')
   seen.agents = stored.map(one => ({ id: one.id, status: 'running', description: one.title }))
 }
@@ -2715,7 +2715,7 @@ test('after a reload a running subagent keeps its pane: its next call is logged 
   await settle()
   expect(closed(seen.runs, 'rex block close block:n1')).toBe(1)
   expect(agentFiles(seen.logs)).toEqual([])
-  expect(seen.state.value.value).toEqual([])
+  expect(seen.state.value.value.panes).toEqual([])
 })
 
 test('a call that comes before the start waits for the panes to be taken up, and starts no second log', FULL, async ($, on) => {
@@ -2759,7 +2759,7 @@ test('after a reload what the subagent said before it is not said again', async 
   await settle()
 
   expect(seen.logs.get(LOG)).toBe('one\n\n⏺ After.\n')
-  expect(seen.state.value.value[0].after).toBe('u2')
+  expect(seen.state.value.value.panes[0].after).toBe('u2')
 })
 
 test('after a reload a typed line already sent is not sent again', async ($, on) => {
@@ -2823,7 +2823,7 @@ test('after a reload a pane whose subagent is gone is closed with its files', as
   expect(closed(seen.runs, 'rex block close block:n1')).toBe(1)
   expect(agentFiles(seen.logs)).toEqual([])
   expect(seen.runs.some(argv => argv[0] === '/bin/rm' && argv.includes(DIR + 'a1.img1.png'))).toBe(true)
-  expect(seen.state.value.value).toEqual([])
+  expect(seen.state.value.value.panes).toEqual([])
 })
 
 test('after a reload a subagent whose end neither copy heard of is shown finished, and its pane closes', async ($, on) => {
@@ -2848,7 +2848,7 @@ test('after a reload an agent whose pane was still to open gets it', async ($, o
 
   expect(splits(seen.runs)).toEqual(['block:me --split=right'])
   expect(seen.logs.get(LOG)).toBe('one\n')
-  expect(seen.state.value.value[0].pane).toBe('block:n1')
+  expect(seen.state.value.value.panes[0].pane).toBe('block:n1')
 })
 
 test('after a reload an agent whose pane was closed by hand gets no other, and is logged on', FULL, async ($, on) => {
@@ -2893,7 +2893,7 @@ test('a teammate whose idle pane has closed is kept, without a pane', async ($, 
   await clock.advance(20000)
   await settle()
 
-  expect(seen.state.value.value.map((one: any) => [one.id, one.status, one.pane, one.gaveUp])).toEqual([['a1', 'idle', undefined, true]])
+  expect(seen.state.value.value.panes.map((one: any) => [one.id, one.status, one.pane, one.gaveUp])).toEqual([['a1', 'idle', undefined, true]])
 })
 
 test('a reload that turned panes off closes them', { options: { panes: 'off' } }, async ($, on) => {
@@ -2905,7 +2905,7 @@ test('a reload that turned panes off closes them', { options: { panes: 'off' } }
   expect(closed(seen.runs, 'rex block close block:n1')).toBe(1)
   expect(closed(seen.runs, 'rex block close block:n2')).toBe(1)
   expect(agentFiles(seen.logs)).toEqual([])
-  expect(seen.state.value.value).toEqual([])
+  expect(seen.state.value.value.panes).toEqual([])
 })
 
 test('a value of another shape is ignored', async ($, on) => {
@@ -2919,7 +2919,7 @@ test('a value of another shape is ignored', async ($, on) => {
   seen.spawned = { agentId: 'a2' }
   await spawn($, 'two')
 
-  expect(seen.state.value).toMatchObject({ shape: 'panes-1', value: [{ id: 'a2' }] })
+  expect(seen.state.value).toMatchObject({ shape: 'panes-1', value: { panes: [{ id: 'a2' }] } })
 })
 
 test('the first spawn after a reload does not sweep an adopted log', async ($, on) => {
@@ -2958,6 +2958,9 @@ test('handled is stored before the line is sent', async ($, on) => {
   expect(seen.order.slice(0, 2)).toEqual(['kept 1', 'sent'])
 })
 
+// What was kept, as the copy of the mod a reload starts writes it back.
+const laterCopy = (value: any) => ({ ...value, value: { ...value.value, copy: value.value.copy + 1 } })
+
 test('a copy of the mod another has taken over from sends no line and keeps no pane it opens', async ($, on) => {
   mock.clock(on)
   const seen = world(on, REX)
@@ -2966,7 +2969,7 @@ test('a copy of the mod another has taken over from sends no line and keeps no p
   seen.layoutGate = new Promise<void>(resolve => { release = resolve })
   await spawn($, 'two')
   // the new copy claims what was kept
-  const taken = (seen.state = { ...seen.state, version: seen.state.version + 1 })
+  const taken = (seen.state = { value: laterCopy(seen.state.value), version: seen.state.version + 1 })
   release()
   await settle()
   seen.type('stop\n')
@@ -3009,8 +3012,159 @@ test('the session end keeps no agent', async ($, on) => {
   mock.clock(on)
   const seen = world(on, REX)
   await spawn($, 'one')
-  expect(seen.state.value.value.length).toBe(1)
+  expect(seen.state.value.value.panes.length).toBe(1)
   await $.session.end({ reason: 'exit' } as never)
 
-  expect(seen.state.value.value).toEqual([])
+  expect(seen.state.value.value.panes).toEqual([])
+})
+
+test('a write that lands late, over a newer one, does not end the only copy', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+  const type = async (text: string) => {
+    seen.type(text + '\n')
+    await settle()
+    await clock.advance(3000)
+    await settle()
+  }
+  let release = () => {}
+  seen.setGate = new Promise<void>(resolve => { release = resolve })
+  // neither write answers in time, and the second asks for no version
+  await type('one')
+  await type('two')
+  seen.setGate = undefined
+  await type('three')
+  release()
+  await settle()
+  await type('four')
+
+  expect(seen.sent.map(s => s.text)).toEqual(['one', 'two', 'three', 'four'])
+  expect(seen.state.value.value.panes[0].handled).toBe(4)
+})
+
+test('a line is kept before it is sent where the value was started over', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+  seen.state = { value: undefined, version: 0 }
+  seen.order.length = 0
+  seen.type('stop\n')
+  await settle()
+
+  expect(seen.order.slice(0, 2)).toEqual(['kept 1', 'sent'])
+})
+
+test('a later version of the mod, which keeps another shape, takes over too', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+  const taken = (seen.state = { value: { shape: 'panes-2', value: {} }, version: seen.state.version + 1 })
+  seen.type('stop\n')
+  await settle()
+
+  expect(seen.sent).toEqual([])
+  expect(seen.state).toBe(taken)
+})
+
+test('a write of the old copy between the claim\'s read and its own is read too', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  reloaded(seen, kept())
+  seen.inboxes.set(INBOX, 'sent by the old copy\ntyped since\n')
+  seen.afterRead = () => {
+    seen.afterRead = undefined
+    seen.state = { value: { shape: 'panes-1', value: { copy: 1, panes: [kept({ handled: 1 })] } }, version: seen.state.version + 1 }
+  }
+  await start($)
+
+  expect(seen.sent.map(s => s.text)).toEqual(['typed since'])
+  expect(seen.state.value.value.copy).toBeGreaterThan(1)
+})
+
+test('after a reload a teammate that went idle meanwhile is shown idle, closes, and can be woken', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  reloaded(seen, kept({ spawn: { ...kept().spawn, teammate: true } }))
+  seen.agents = [{ id: 'a1', status: 'idle', description: 'one' }]
+  await start($)
+  expect(seen.logs.get(LOG)).toBe('one\n\n✓ idle\n')
+  await clock.advance(20000)
+  await settle()
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(1)
+  await wake($, 'a1', 'go on')
+  await settle()
+
+  expect(splits(seen.runs).length).toBe(1)
+  expect(seen.logs.get(LOG)).toBe('one\nhaiku\n\n┃ go on\n')
+})
+
+test('after a reload an ending not yet written is, with what the subagent said last, and one written is not again', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  const second = { id: 'a2', pane: 'block:n2', log: DIR + 'a2.log', inbox: DIR + 'a2.in' }
+  reloaded(seen, kept({ status: 'completed', doneAt: 2 }), kept({ ...second, status: 'completed', doneAt: 3, told: true, after: 'u1' }))
+  seen.messages.push({ uuid: 'u1', role: 'assistant', text: 'All good.' })
+  await start($)
+
+  expect(seen.logs.get(LOG)).toBe('one\n\n⏺ All good.\n\n✓ completed\n')
+  expect(seen.logs.get(DIR + 'a2.log')).toBe('one\n')
+  await clock.advance(20000)
+  await settle()
+  expect(agentFiles(seen.logs)).toEqual([])
+})
+
+test('an ending is kept as told once its line is written, and not before', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  await teammate($)
+  await turnEnd($, 'a1')
+  await settle()
+  expect(seen.state.value.value.panes[0]).toMatchObject({ status: 'idle', told: true })
+  let release = () => {}
+  seen.setGate = new Promise<void>(resolve => { release = resolve })
+  const reported = report($, 'a1', 'completed')
+  await settle()
+  expect(seen.logs.get(LOG)).not.toContain('✓ completed')
+  release()
+  seen.setGate = undefined
+  await reported
+  await settle()
+
+  expect(seen.logs.get(LOG)).toContain('✓ completed')
+  expect(seen.state.value.value.panes[0]).toMatchObject({ status: 'completed', told: true })
+})
+
+test('SUBAGENT_PANES=off after a reload closes the panes', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, { ...REX, SUBAGENT_PANES: 'off' })
+  reloaded(seen, kept())
+  await start($)
+
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(1)
+  expect(agentFiles(seen.logs)).toEqual([])
+  expect(seen.state.value.value.panes).toEqual([])
+})
+
+test('after a reload with no terminal, the files go and nothing is asked of one', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, HOME)
+  reloaded(seen, kept())
+  await start($)
+
+  expect(seen.runs.map(argv => argv[0])).toEqual(['/bin/rm'])
+  expect(agentFiles(seen.logs)).toEqual([])
+  expect(seen.state.value.value.panes).toEqual([])
+})
+
+test('after a reload where the engine lists no agents for a failure, the pane stays', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  reloaded(seen, kept())
+  seen.noList = true
+  await start($)
+
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(0)
+  expect(seen.logs.has(LOG)).toBe(true)
+  expect(seen.state.value.value.panes.length).toBe(1)
 })

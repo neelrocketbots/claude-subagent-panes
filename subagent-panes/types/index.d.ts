@@ -21,6 +21,8 @@ export type StoredPane = {
   status?: Status
   // The pane could not be opened, or the person closed it: its files go when the agent reports.
   gaveUp?: boolean
+  // Its log has the line saying how it ended.
+  told?: boolean
   log: string
   inbox: string
   // How many lines of the inbox were taken, blank ones included.
@@ -50,8 +52,12 @@ export type StoredPane = {
   where?: string
 }
 
+// The followed agents, and the copy of the mod that kept them: each reload starts one, whose number
+// is above those before it.
+export type Kept = { copy: number; panes: StoredPane[] }
+
 declare module 'claude-code' {
   interface PluginState {
-    'subagent-panes': { panes: Shaped<StoredPane[]> }
+    'subagent-panes': { panes: Shaped<Kept> }
   }
 }

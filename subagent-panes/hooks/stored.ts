@@ -1,23 +1,22 @@
-import { atom } from 'claude-code'
-
-import type { StoredPane } from '../types'
+import type { Kept, StoredPane } from '../types'
 import type { Pane } from './register'
 import type { Terminal } from './terminals'
 
-// The followed agents, as a reload finds them. Change the tag when StoredPane's fields change: it
-// declines what an earlier version of the mod stored.
-export const SHAPE = 'panes-1'
-export const panes = atom({ plugin: 'subagent-panes', key: 'panes' } as const, [], { shape: SHAPE })
+// The tag the followed agents are kept under. Change it when StoredPane's fields change: it
+// declines what an earlier version of the mod kept.
+const SHAPE = 'panes-1'
+export const wrap = (value: Kept) => ({ shape: SHAPE, value })
+export const unwrap = (found?: { shape: string; value: Kept }) => (found?.shape === SHAPE ? found.value : undefined)
 
 // The plain data of a followed agent: a copy, with no field that is undefined.
 export const toStored = (pane: Pane): StoredPane => {
   const {
-    id, title, pane: shown, spawnedAt, status, gaveUp, log, inbox, handled, root, home, after, lastText, doneAt,
+    id, title, pane: shown, spawnedAt, status, gaveUp, told, log, inbox, handled, root, home, after, lastText, doneAt,
     groups, tokens, out, name, spawn, queued, typed, images, where,
   } = pane
 
   return JSON.parse(JSON.stringify({
-    id, title, pane: shown, spawnedAt, status, gaveUp, log, inbox, handled, root, home, after, lastText, doneAt,
+    id, title, pane: shown, spawnedAt, status, gaveUp, told, log, inbox, handled, root, home, after, lastText, doneAt,
     // The prompt is in the log already, and may be long.
     groups, tokens, out, name, spawn: { ...spawn, prompt: '' }, queued, typed, images, where,
   }))

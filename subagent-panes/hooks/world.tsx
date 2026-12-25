@@ -85,11 +85,16 @@ export const world = (
     spawned: {} as Record<string, unknown>,
     // the session's agents as $.agent.list() answers them
     agents: [] as Array<Record<string, unknown>>,
+    // while set, it cannot say
+    noList: false,
     // what $.state holds under the mod's key, as a reload finds it, and what its reads and writes do
     state: { value: undefined as any, version: 0 },
     stateMode: 'ok' as 'ok' | 'throw' | 'hang',
     // while set, a read of it answers only once it settles
     stateGate: undefined as undefined | Promise<void>,
+    // while set, a write to it lands only once it settles; and what comes between a read and its answer
+    setGate: undefined as undefined | Promise<void>,
+    afterRead: undefined as undefined | (() => void),
     // what happened to a typed line, in order: the count kept, the line sent
     order: [] as string[],
     // every child held open so far, in the order they were started
@@ -172,14 +177,18 @@ export const world = (
     if (seen.stateMode === 'hang') return new Promise(() => undefined)
     if (seen.stateGate) await seen.stateGate
 
-    return { value: { ...seen.state } }
+    const value = { ...seen.state }
+    seen.afterRead?.()
+
+    return { value }
   })
-  on('state.set', (_: unknown, e: any) => {
+  on('state.set', async (_: unknown, e: any) => {
     if (seen.stateMode === 'throw') throw new Error('no state')
     if (seen.stateMode === 'hang') return new Promise(() => undefined)
+    if (seen.setGate) await seen.setGate
     if (e.ifVersion !== undefined && e.ifVersion !== seen.state.version) return { value: { isSet: false, version: seen.state.version } }
     seen.state = { value: JSON.parse(JSON.stringify(e.value)), version: seen.state.version + 1 }
-    seen.order.push('kept ' + e.value.value.map((one: any) => one.handled).join())
+    seen.order.push('kept ' + e.value.value.panes.map((one: any) => one.handled).join())
 
     return { value: { isSet: true, version: seen.state.version } }
   })
@@ -339,7 +348,11 @@ export const world = (
   on('tool.call', async (_: unknown, e: any) => (await seen.answer?.(e)) ?? { result: {} })
   on('agent.report', (_: unknown, e: any) => ({ text: e.text }))
   on('turn.start', (_: unknown, e: any) => ({ turnId: e.turnId }))
-  on('agent.list', () => ({ value: seen.agents }))
+  on('agent.list', () => {
+    if (seen.noList) throw new Error('no list')
+
+    return { value: seen.agents }
+  })
   on('turn.complete', (_: unknown, e: any) => ({ text: e.answer }))
 
   return seen
