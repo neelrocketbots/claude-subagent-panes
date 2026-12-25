@@ -32,6 +32,8 @@ Only Rex has been run for real. tmux and iTerm2 have run against fakes, and tmux
 
 The same view Claude Code gives of a subagent: the task, its replies, and between them one dim line summing up its tool calls. A row above the input line shows run time and tokens, and turns into `Done in ...` at the end. A row under it shows where the subagent works, as a statusline would: the directory (a worktree's is written from the session's), the git branch, how many files changed and the commits ahead of and behind its upstream, in colour. It is checked every 5 seconds.
 
+The pane also tells the terminal what its subagent is doing (working, done, failed or idle), with the task and the subagent's name, through the program status protocol (OSC 7501). Rex shows it in its tab headers and session picker for as long as the pane is there; other terminals ignore it.
+
 ```
 Inspect coupon.js
 haiku-5-5

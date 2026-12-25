@@ -19,6 +19,12 @@ our ($C, $tiny, $H) = (80, 0, 20);
 my ($t0, $tend, $tok, $tick, $last) = (undef, undef, 0, 0, '');
 our $state = 'live';   # live | done | gone
 
+# For the status reports: the log's first line (the task), the subagent's name, and the last report and its state.
+our ($task, $who) = (undef, '');
+my ($reported, $as) = ('', '');
+# The mod's finishing lines, and the state each one reports.
+my %ends = ("\xe2\x9c\x93 completed" => 'done', "\xe2\x9c\x97 failed" => 'error', "\xe2\x9c\x93 stopped" => 'idle', "\xe2\x9c\x93 idle" => 'idle');
+
 # The scrolling area: rows used, lines shown, and whether the last one was a tool result.
 my $used = 0;
 our ($n, $res) = (0, 0);
@@ -142,6 +148,39 @@ sub clean {
   $l = strip_c1($l);
   $l =~ s/[\x00-\x08\x0b-\x1f\x7f]//g;
   $l;
+}
+
+# ---- status reports ----
+
+# A report's text as its key takes it: one line without control characters, at most $max bytes of whole characters, in base64.
+sub report_text {
+  my ($text, $max) = @_;
+  (my $line = clean($text)) =~ tr/\t\n/  /;
+  my $u = substr(decode('UTF-8', $line), 0, $max);
+  chop $u while length(encode('UTF-8', $u)) > $max;
+  MIME::Base64::encode_base64(encode('UTF-8', $u), '');
+}
+
+# Tells the terminal what the subagent is doing (OSC 7501, the program status protocol). Terminals that do not know it ignore it.
+sub report {
+  my ($status) = @_;
+  my $title = report_text($who, 180);
+  my $pairs = "state=$status:app=subagent-panes" . ($title ne '' ? ":title=$title" : '') . ':msg=' . report_text($task // '', 600);
+  my $seq = "\e]7501;$pairs\e\\";
+  return if $seq eq $reported;
+  ($reported, $as) = ($seq, $status);
+  out($seq);
+}
+
+# A new line of the log: the first names the task and starts the work, a finishing line ends it. Only new lines
+# come here, so a redraw reports nothing, and nor does a report's own text once the work has ended.
+sub heed {
+  my ($l) = @_;
+  if (!defined $task) {
+    $task = $l;
+    report('working');
+  }
+  elsif ($as eq 'working' and $ends{$l}) { report($ends{$l}) }
 }
 
 # ---- status row ----
@@ -552,6 +591,7 @@ sub pull {
   }
   elsif (!-e $log) {
     $state = 'gone' if $state ne 'gone';
+    report('idle') if $as eq 'working';
     return 1;
   }
   seek($fh, 0, 1);
@@ -577,6 +617,7 @@ sub take_lines {
     if ($ln =~ /^\x02/) { control($ln) }
     elsif ($ln =~ /^\x01(\S+) (.*)$/s) { group($1, $2) }
     else {
+      heed($ln);
       remember($ln);
       show_line($ln);
     }
@@ -731,7 +772,8 @@ sub setup {
   $tty = -t STDIN;
   # -iexten: Ctrl+V reaches the viewer.
   system('stty', '-echo', '-icanon', '-isig', '-iexten', 'min', '0', 'time', '0') if $tty;
-  $ask = ask_for(defined $ARGV[2] ? $ARGV[2] : '');
+  $who = $ARGV[2] // '';
+  $ask = ask_for($who);
   $gfx = graphics();
   $SIG{WINCH} = sub { $resized = 1 };
   $SIG{TERM} = $SIG{HUP} = \&leave;

@@ -10,7 +10,7 @@ tmp=$(mktemp -d "${TMPDIR:-.}/pane-test.XXXXXX") || exit 1
 trap 'rm -rf "$tmp"' EXIT
 log=$tmp/log; : > "$log"
 cmd="stty cols 45 rows 14; exec perl subagent-panes/bin/pane.pl $log $tmp/inbox tester"
-if script -q -F /dev/null true >/dev/null 2>&1; then script -q -F "$tmp/out" sh -c "$cmd" </dev/null >/dev/null 2>&1 &
+if script -q -F /dev/null true </dev/null >/dev/null 2>&1; then script -q -F "$tmp/out" sh -c "$cmd" </dev/null >/dev/null 2>&1 &
 else script -q -f -c "$cmd" "$tmp/out" </dev/null >/dev/null 2>&1 & fi
 pid=$!
 sleep 0.5
@@ -35,7 +35,7 @@ perl -MMIME::Base64 -e 'print decode_base64("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAY
 printf 'printf PNG > "$1"\n' > "$tmp/clip.sh"; mkdir "$tmp/my shots"; printf JPG > "$tmp/my shots/pic.JPG"
 cmd="stty cols 45 rows 14; SUBAGENT_PANES_IMAGES=on SUBAGENT_PANES_PASTE='sh $tmp/clip.sh' exec perl subagent-panes/bin/pane.pl $tmp/log2 $tmp/a.in tester"
 feed() { sleep 0.8; printf '\026'; sleep 0.3; printf '\177\026'; sleep 0.3; printf 'look %s/my\\ shots/pic.JPG /no/such.png\r' "$tmp"; sleep 0.8; }
-if script -q -F /dev/null true >/dev/null 2>&1; then feed | script -q -F "$tmp/out2" sh -c "$cmd" >/dev/null 2>&1 &
+if script -q -F /dev/null true </dev/null >/dev/null 2>&1; then feed | script -q -F "$tmp/out2" sh -c "$cmd" >/dev/null 2>&1 &
 else feed | script -q -f -c "$cmd" "$tmp/out2" >/dev/null 2>&1 & fi
 pid=$!
 sleep 2.6
@@ -45,4 +45,25 @@ want=$(printf '[Image #2] look [Image #3] /no/such.png\037%s/a.img2.png\037%s/a.
 # A sent line that names an image has its thumbnail under it, in the kitty graphics protocol: sent under the image's
 # number, and shown by rows of the placeholder character in that number's colour.
 grep -q '_Ga=T,U=1,i=7,c=6,r=3,f=100,q=2,m=0;iVBOR' "$tmp/out2" && [ "$(perl -0777 -ne 'my $n = () = /\e\[38;5;7m\xf4\x8e\xbb\xae/g; print $n' "$tmp/out2")" -ge 3 ] || { echo "pane: FAILED (no thumbnail under a line that names an image)"; exit 1; }
+# The status reports (OSC 7501): working once the task is read, then how it ended. A redraw (the footer's first line
+# makes one) and the report's own text under the finishing line say nothing again.
+reports() { perl -0777 -ne 'print join(" ", /\e\]7501;state=(\w+):app=subagent-panes:/g)' "$1"; }
+[ "$(reports "$tmp/out")" = working ] || { echo "pane: FAILED (status reports of a running subagent: $(reports "$tmp/out"))"; exit 1; }
+printf 'Fails\nhaiku-5-5\n\n\xe2\x9c\x97 failed\n\n\xe2\x9c\x93 completed\n\002where dir\n' > "$tmp/log3"
+cmd="stty cols 45 rows 14; exec perl subagent-panes/bin/pane.pl $tmp/log3 $tmp/c.in tester"
+if script -q -F /dev/null true </dev/null >/dev/null 2>&1; then script -q -F "$tmp/out3" sh -c "$cmd" </dev/null >/dev/null 2>&1 &
+else script -q -f -c "$cmd" "$tmp/out3" </dev/null >/dev/null 2>&1 & fi
+pid=$!
+sleep 0.8
+pkill -TERM -P $pid 2>/dev/null; sleep 0.3; kill $pid 2>/dev/null; wait 2>/dev/null
+[ "$(reports "$tmp/out3")" = "working error" ] || { echo "pane: FAILED (status reports of a failed subagent: $(reports "$tmp/out3"))"; exit 1; }
+# A log that goes while its subagent is working leaves it idle.
+printf 'Goes\nhaiku-5-5\n\n' > "$tmp/log4"
+cmd="stty cols 45 rows 14; exec perl subagent-panes/bin/pane.pl $tmp/log4 $tmp/d.in tester"
+if script -q -F /dev/null true </dev/null >/dev/null 2>&1; then script -q -F "$tmp/out4" sh -c "$cmd" </dev/null >/dev/null 2>&1 &
+else script -q -f -c "$cmd" "$tmp/out4" </dev/null >/dev/null 2>&1 & fi
+pid=$!
+sleep 0.8; rm "$tmp/log4"; sleep 0.5
+pkill -TERM -P $pid 2>/dev/null; sleep 0.3; kill $pid 2>/dev/null; wait 2>/dev/null
+[ "$(reports "$tmp/out4")" = "working idle" ] || { echo "pane: FAILED (status reports when the log goes: $(reports "$tmp/out4"))"; exit 1; }
 echo "pane: ok"

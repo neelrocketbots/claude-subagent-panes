@@ -8,10 +8,22 @@ use FindBin ();
 require "$FindBin::Bin/../subagent-panes/bin/pane.pl";
 
 # The viewer's state the tests set or read.
-our ($inbox, $C, $H, $tiny, $foot, $where, $state, $n, $buf, $imgn, %img, @seen);
+our ($inbox, $C, $H, $tiny, $foot, $where, $state, $n, $buf, $imgn, %img, @seen, $task, $who);
 
 sub plain { my ($s) = @_; $s =~ s/\e\[[0-9;]*m//g; $s }
 sub slurp { open my $h, '<', $_[0] or return ''; local $/; <$h> }
+
+# What the viewer would write now (and it is written no more).
+sub written {
+  my $got = '';
+  local $tiny = 1;   # no synchronized update around it
+  open my $h, '>', \$got or die;
+  my $old = select $h;
+  flush();
+  select $old;
+  $got;
+}
+sub osc { "\e]7501;state=$_[0]:app=subagent-panes$_[1]\e\\" }
 
 my $dir = tempdir(CLEANUP => 1);
 my $base = "$dir/a";
@@ -91,6 +103,61 @@ subtest 'Enter writes one line to the inbox' => sub {
 subtest 'an image path that is no file stays as typed' => sub {
   is(mark('/no/such.png', $base), '/no/such.png');
   is($imgn, 0);
+};
+
+subtest 'a status report, byte for byte' => sub {
+  written();
+  ($task, $who) = ('Inspect coupon.js', 'tester');
+  for my $s (qw(working done error idle)) {
+    report($s);
+    is(written(), osc($s, ':title=dGVzdGVy:msg=SW5zcGVjdCBjb3Vwb24uanM='));
+  }
+  report('idle');
+  is(written(), '', 'the same state and text are reported once');
+  $task = 'Other';
+  report('idle');
+  is(written(), osc('idle', ':title=dGVzdGVy:msg=T3RoZXI='), 'new text is reported again');
+  $who = '';
+  report('working');
+  is(written(), osc('working', ':msg=T3RoZXI='), 'no title without a name');
+};
+
+subtest 'report text is short, and free of control characters' => sub {
+  # Two-byte characters at odd places, so a cut by bytes would split one.
+  my $long = 'a' . ("\xc3\xa9" x 5000);
+  for my $case (['working', $long, $long], ['done', "a\x07b\xc2\x9bc\x9bd\ne\tf\e[31mg", "t\x07\xc2\x9b\nu"]) {
+    my $s;
+    ($s, $task, $who) = @$case;
+    written();
+    report($s);
+    my $seq = written();
+    cmp_ok(length $seq, '<', 4096);
+    my %max = (msg => 600, title => 180);
+    for my $key (qw(msg title)) {
+      my ($b64) = $seq =~ /:$key=([A-Za-z0-9+\/=]*)/;
+      my $bytes = MIME::Base64::decode_base64($b64 // '');
+      cmp_ok(length $bytes, '<=', $max{$key}, "$key length");
+      my $text = eval { Encode::decode('UTF-8', my $copy = $bytes, Encode::FB_CROAK()) };
+      ok(defined $text, "$key is UTF-8");
+      unlike($text // '', qr/[\x00-\x1f\x7f-\x{9f}]/, "$key has no control character");
+    }
+  }
+};
+
+subtest 'the lines that change the status' => sub {
+  my %ends = ("\xe2\x9c\x93 completed" => 'done', "\xe2\x9c\x97 failed" => 'error', "\xe2\x9c\x93 stopped" => 'idle', "\xe2\x9c\x93 idle" => 'idle');
+  for my $end (sort keys %ends) {
+    written();
+    ($task, $who) = (undef, '');
+    heed('Task');
+    is(written(), osc('working', ':msg=VGFzaw=='), 'the first line starts the work');
+    heed("\xe2\x9c\x93 4 tests pass");
+    is(written(), '', 'another line says nothing');
+    heed($end);
+    is(written(), osc($ends{$end}, ':msg=VGFzaw=='));
+    heed("\xe2\x9c\x97 failed");
+    is(written(), '', 'the report under the finishing line changes nothing');
+  }
 };
 
 done_testing;
