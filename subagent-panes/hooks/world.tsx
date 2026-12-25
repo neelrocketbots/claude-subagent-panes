@@ -47,6 +47,8 @@ export const world = (
 ) => {
   const seen = {
     runs: [] as string[][],
+    // what was run, written and asked of the session, as one list in order
+    calls: [] as string[],
     limits: [] as Array<number | undefined>,
     logs: new Map<string, string>(),
     inboxes: new Map<string, string>(),
@@ -169,7 +171,11 @@ export const world = (
     node.block_id === block ? node.rect : node.split ? find(node.split.before, block) ?? find(node.split.after, block) : undefined
   on('env.get', (_: unknown, e: any) => ({ value: e.name in env ? env[e.name] : undefined }))
   on('session.id', () => ({ value: 's1' }))
-  on('session.cwd', () => ({ value: mode.cwd ?? '/work/proj' }))
+  on('session.cwd', () => {
+    seen.calls.push('cwd')
+
+    return { value: mode.cwd ?? '/work/proj' }
+  })
   on('process.hookEnv', () => ({ value: mode.noRoot ? {} : { CLAUDE_PLUGIN_ROOT: ROOT } }))
   on('session.messages', (_: unknown, e: any) => {
     seen.asked.push({ agentId: e.agentId, after: e.after, last: e.last })
@@ -225,6 +231,7 @@ export const world = (
   })
   on('fs.write', (_: unknown, e: any) => {
     seen.logs.set(e.path, e.text)
+    seen.calls.push('write ' + e.path)
 
     const gate = seen.writeGate
 
@@ -291,6 +298,7 @@ export const world = (
   on('process.run', (_: unknown, e: any) => {
     const argv: string[] = [...e.argv]
     seen.runs.push(argv)
+    seen.calls.push(argv.join(' '))
     seen.limits.push(e.init?.timeoutMs)
     if (seen.down) throw new Error('host down')
     if (seen.aborting) throw new Error('subagent-panes: $.process.run(' + argv[0] + ') aborted')

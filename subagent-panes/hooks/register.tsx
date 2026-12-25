@@ -30,7 +30,10 @@ const CACHE = '/.cache/claude-subagent-panes'
 // crash leaves logs), the folders that emptied, and any left empty for over an hour (a new session's is empty for a
 // moment). A removal makes a folder new again, so the first kind go at once. No link is followed.
 export const SWEEP =
-  'find "$1" -mindepth 2 -maxdepth 2 -type f -mtime +14 -delete -print 2>/dev/null | while IFS= read -r f; do rmdir "${f%/*}" 2>/dev/null; done; find "$1" -mindepth 1 -maxdepth 1 -type d -empty -mmin +60 -delete 2>/dev/null; exit 0'
+  'find "$1" -mindepth 2 -maxdepth 2 -type f -mtime +14 -exec sh -c \'rm -f "$1" && rmdir "${1%/*}"\' sh {} ";" 2>/dev/null; find "$1" -mindepth 1 -maxdepth 1 -type d -empty -mmin +60 -delete 2>/dev/null; exit 0'
+// Makes a session's folder where it is missing, private to the person, and renews its time: a sweep
+// takes only a folder that has been empty for an hour.
+const PREPARE = 'mkdir -p -m 700 "$1" && touch "$1"'
 const MAX_LINE = 240
 const MAX_REPLY_LINES = 12
 const MAX_REPLY_CHARS = 1200
@@ -706,9 +709,6 @@ const setUp = async ($: EngineInterface, input: Spawned): Promise<Pane | undefin
   const dir = home + CACHE + '/' + (await $.session.id())
   const log = dir + '/' + input.agentId + '.log'
   const inbox = dir + '/' + input.agentId + '.in'
-  // Before every log: the end of a session, or another's sweep, may have removed the folder.
-  // Only the person may read what the subagents did.
-  await sys.run(['/bin/mkdir', '-p', '-m', '700', dir])
   // Every spawn waits for this before writing its header, so the sweep cannot take a header
   // written by a spawn at the same moment.
   let ready = prepared.get(dir)
@@ -718,7 +718,8 @@ const setUp = async ($: EngineInterface, input: Spawned): Promise<Pane | undefin
       // taken up first; where that has not come to an end, nothing is swept.
       if (!(await caughtUp($))) return false
       const keep = [...held.values()].map(p => p.log.slice(dir.length + 1, -'.log'.length))
-      await sys.run(['/bin/sh', '-c', LEFTOVERS, 'sh', dir, ...keep]).catch(() => undefined)
+      // One that did not run is tried again at the next spawn.
+      await sys.run(['/bin/sh', '-c', LEFTOVERS, 'sh', dir, ...keep]).catch(() => prepared.delete(dir))
 
       return true
     })()
@@ -730,6 +731,9 @@ const setUp = async ($: EngineInterface, input: Spawned): Promise<Pane | undefin
   const root = await $.session.cwd().catch(() => '')
   // The files of its last pane (a teammate's) have the same names: they go first.
   await chains.get(input.agentId)
+  // Last before the write, with nothing awaited between: the end of a session, or another's sweep,
+  // may have removed the folder, or be about to. Only the person may read what the subagents did.
+  await sys.run(['/bin/sh', '-c', PREPARE, 'sh', dir])
   await $.fs.write(log, title + '\n' + oneLine(short(input.model)) + '\n' + promptBlock(input.prompt, { root, home }))
   // Other sessions' folders, once this one holds a log and so is not taken for empty. Nothing waits.
   if (adoptedFirst && !swept.has(dir)) {
@@ -819,7 +823,7 @@ const follow = async ($: EngineInterface, input: Spawned, retry: boolean, asked 
 // OPEN_LIMIT_MS; a full window is not waited for here but by the waiting list. Returns true
 // while the agent is waiting.
 // Why openings ended without a pane, or opened only on a guess: one line each, per session folder.
-// Kept in why.txt beside the logs (the sweep takes only .log and .in files), so it outlives them.
+// Kept in why.txt beside the logs (LEFTOVERS takes only .log, .in and .png files), so it outlives them.
 const whys = new Map<string, string[]>()
 const explain = async ($: EngineInterface, agent: Pane, outcome: string) => {
   const file = agent.log.slice(0, agent.log.lastIndexOf('/') + 1) + 'why.txt'

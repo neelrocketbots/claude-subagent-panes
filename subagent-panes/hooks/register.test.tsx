@@ -296,6 +296,8 @@ test('a pane the person closed by hand: the close is harmless and the log is rem
   expect(logs.has(LOG)).toBe(false)
 })
 
+// What readies the session folder: made private where missing, and its time renewed.
+const PREPARE = '/bin/sh -c mkdir -p -m 700 "$1" && touch "$1" sh ' + DIR.slice(0, -1)
 const EXPECTED = JSON.stringify({
   started: { model: 'claude-haiku-5-5', agentId: 'a1' },
   called: { result: {} },
@@ -350,7 +352,7 @@ for (const [name, env] of [['Rex', REX], ['tmux', TMUX], ['iTerm2', ITERM]] as c
     await report($, 'a1', 'completed')
     await clock.advance(20000)
 
-    expect(runs.some(argv => argv.join(' ') === '/bin/mkdir -p -m 700 ' + DIR.slice(0, -1))).toBe(true)
+    expect(runs.some(argv => argv.join(' ') === PREPARE)).toBe(true)
     expect(limits.length).toBeGreaterThan(4)
     expect(limits.every(ms => ms === 3000)).toBe(true)
   })
@@ -3638,28 +3640,30 @@ test('a teammate woken with panes off gets a fresh pane for one the person asked
 
 const CACHE = DIR.slice(0, DIR.lastIndexOf('/s1/'))
 const sweeps = (runs: string[][]) => runs.filter(argv => argv[2] === SWEEP)
-const made = (runs: string[][]) => runs.filter(argv => argv.join(' ') === '/bin/mkdir -p -m 700 ' + DIR.slice(0, -1)).length
+const made = (runs: string[][]) => runs.filter(argv => argv.join(' ') === PREPARE).length
 
-test('old session folders are swept once a session, after the folder is prepared, and no spawn waits for it', async ($, on) => {
+test('old session folders are swept once a session, after a log is written, and no spawn waits for it', async ($, on) => {
   mock.clock(on)
-  const { runs } = world(on, REX, undefined, { stuck: '-mtime' })
+  const { runs, calls } = world(on, REX, undefined, { stuck: '-mtime' })
 
   await spawn($, 'one')
   await spawn($, 'two')
 
   expect(sweeps(runs)).toEqual([['/bin/sh', '-c', SWEEP, 'sh', CACHE]])
-  expect(runs.findIndex(argv => argv[0] === '/bin/mkdir')).toBeLessThan(runs.findIndex(argv => argv[2] === SWEEP))
+  expect(calls.indexOf('write ' + LOG)).toBeLessThan(calls.indexOf('/bin/sh -c ' + SWEEP + ' sh ' + CACHE))
   expect(splits(runs).length).toBe(2)
 })
 
-test('the session folder is made again before each log, in case a sweep or an end took it', async ($, on) => {
-  const { runs } = world(on, REX)
+// A sweep elsewhere takes a folder that has been empty for an hour: nothing may come between.
+test('the session folder is made, and made new, just before each log is written', async ($, on) => {
+  const { runs, calls } = world(on, REX)
 
   await spawn($, 'one')
   expect(made(runs)).toBe(1)
   await spawn($, 'two')
 
   expect(made(runs)).toBe(2)
+  for (const log of [LOG, DIR + 'a2.log']) expect(calls[calls.indexOf('write ' + log) - 1]).toBe(PREPARE)
 })
 
 test('a sweep waits for what a reload left to be taken up', async ($, on) => {
