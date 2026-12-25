@@ -718,8 +718,8 @@ const setUp = async ($: EngineInterface, input: Spawned): Promise<Pane | undefin
       // taken up first; where that has not come to an end, nothing is swept.
       if (!(await caughtUp($))) return false
       const keep = [...held.values()].map(p => p.log.slice(dir.length + 1, -'.log'.length))
-      // One that did not run is tried again at the next spawn.
-      await sys.run(['/bin/sh', '-c', LEFTOVERS, 'sh', dir, ...keep]).catch(() => prepared.delete(dir))
+      // One that did not run is let go: run at a later spawn, it could take the log of an agent not yet held.
+      await sys.run(['/bin/sh', '-c', LEFTOVERS, 'sh', dir, ...keep]).catch(() => undefined)
 
       return true
     })()

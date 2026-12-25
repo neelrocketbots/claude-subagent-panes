@@ -3666,6 +3666,17 @@ test('the session folder is made, and made new, just before each log is written'
   for (const log of [LOG, DIR + 'a2.log']) expect(calls[calls.indexOf('write ' + log) - 1]).toBe(PREPARE)
 })
 
+// Run again, its keep list could miss an agent whose header is written and which is not held yet.
+test('leftovers that could not be removed are let go, not tried again at a later spawn', async ($, on) => {
+  const { runs, logs } = world(on, REX, undefined, { failsOn: 'for f in *.log *.in' })
+
+  await spawn($, 'one')
+  await spawn($, 'two')
+
+  expect(runs.filter(argv => argv[2]?.includes('for f in *.log *.in')).length).toBe(1)
+  expect([logs.has(LOG), logs.has(DIR + 'a2.log')]).toEqual([true, true])
+})
+
 test('a sweep waits for what a reload left to be taken up', async ($, on) => {
   mock.clock(on)
   const seen = world(on, REX)

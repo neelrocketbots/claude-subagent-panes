@@ -34,7 +34,7 @@ export const startChild = (argv: string[]) => {
   }
 }
 
-type Mode = { fails?: string; stuck?: string; noOpen?: boolean; undrawn?: boolean; hangOn?: string; noRoot?: boolean; cwd?: string; broken?: boolean; gone?: boolean; throws?: boolean | 'append'; hang?: boolean; sent?: unknown; tmuxPanes?: string; noCommands?: boolean; surfaces?: string[]; refused?: boolean; narrow?: boolean }
+type Mode = { failsOn?: string; fails?: string; stuck?: string; noOpen?: boolean; undrawn?: boolean; hangOn?: string; noRoot?: boolean; cwd?: string; broken?: boolean; gone?: boolean; throws?: boolean | 'append'; hang?: boolean; sent?: unknown; tmuxPanes?: string; noCommands?: boolean; surfaces?: string[]; refused?: boolean; narrow?: boolean }
 
 // A world beneath the mod: the environment, a Rex that keeps the window's layout, a tmux and
 // an iTerm2 that answer what the mod runs, the log files, the inboxes people typed into, and
@@ -305,6 +305,7 @@ export const world = (
     if (mode.throws === true || (mode.throws === 'append' && argv[0] === '/bin/sh' && argv[1] === '-c' && argv[2]?.startsWith('cat'))) throw new Error('host down')
     if (mode.hangOn && argv[0] === mode.hangOn) return new Promise(() => undefined)
     if (argv[0] === mode.fails) throw new Error('host down')
+    if (mode.failsOn && argv[2]?.includes(mode.failsOn)) throw new Error('host down')
     // a script that never answers, by what it is given to run
     if (mode.stuck && argv[2]?.includes(mode.stuck)) return new Promise(() => undefined)
     // an append that never answers
