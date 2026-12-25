@@ -1,7 +1,7 @@
 import type { EngineInterface, Register } from 'claude-code'
 
 import { lines, type Lines } from './stream'
-import { detect, type Sys, type Terminal } from './terminals'
+import { detect, type PanesLayout, type Sys, type Terminal } from './terminals'
 
 const CLOSE_AFTER_MS = 20000
 const POLL_MS = 1000
@@ -239,6 +239,8 @@ const clip = (text: string) => {
   return (cut ? out + '…' : out).split('\n').map(cap).join('\n')
 }
 
+// The layout option. Changing it reloads the mod.
+let layout: PanesLayout = 'split'
 // Module state: a reload forgets the panes that are open, which then stay until closed by hand.
 const held = new Map<string, Pane>()
 // Panes open one at a time, in spawn order, detached: no spawn waits for a terminal.
@@ -536,6 +538,7 @@ const track = async ($: EngineInterface, input: { agentId: string; title: string
       viewerEnv,
     },
     { ...sys, note: line => void notes.push(line) },
+    layout,
   )
   if (!terminal) return undefined
   const dir = home + '/.cache/claude-subagent-panes/' + (await $.session.id())
@@ -835,6 +838,7 @@ const closeAgent = async ($: EngineInterface, agentId: string) => {
 export const register: Register = (on, options) => {
   const off = options.panes === 'off'
   const full = options.detail === 'full'
+  layout = options.layout === 'float' || options.layout === 'tab' ? options.layout : 'split'
 
   on('agent.spawn', async ($, e, next) => {
     const started = await next(e)

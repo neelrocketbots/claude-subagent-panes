@@ -1,5 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
+import { floatBounds } from './layout'
 import { whereText } from './register'
 import { detect } from './terminals'
 import { agentFiles, closed, closedLine, DIR, HOME, INBOX, ITERM, LOG, report, REX, ROOT, settle, spawn, spawnOnly, splits, TMUX, world } from './world'
@@ -2362,7 +2363,7 @@ test('tmux starts no events child', async ($, on) => {
 })
 
 test('Rex, a closed block is read from its event line whatever the reason, and from no other line', () => {
-  const closings = detect({ REX_BLOCK: 'block:me' }, { run: async () => ({ exitCode: 0, stdout: '' }) })?.closings
+  const closings = detect({ REX_BLOCK: 'block:me' }, { run: async () => ({ exitCode: 0, stdout: '' }) }, 'split')?.closings
   expect(closings?.argv).toEqual(EVENTS)
   for (const reason of ['request', 'exit', 'session']) expect(closings?.closed(closedLine('block:n1', reason))).toBe('block:n1')
   const others = [
@@ -2372,4 +2373,130 @@ test('Rex, a closed block is read from its event line whatever the reason, and f
     '{"type":"session_event","payload":{"event":{"type":"block_closed","payload":{}}}}',
   ]
   for (const line of others) expect(closings?.closed(line)).toBe(undefined)
+})
+
+const FLOAT = { options: { layout: 'float' } }
+const TAB = { options: { layout: 'tab' } }
+const layers = (runs: string[][]) => runs.filter(argv => argv.includes('session.new_layer'))
+const windows = (runs: string[][]) => runs.filter(argv => argv[1] === 'window' && argv[2] === 'new')
+
+test('layout float: the first pane is a floating layer, the next splits it', FLOAT, async ($, on) => {
+  const { runs } = world(on, { ...REX, SUBAGENT_PANES_PASTE: '/bin/paste' })
+
+  await spawn($, 'one')
+  await spawn($, 'two')
+
+  expect(layers(runs).length).toBe(1)
+  const made = layers(runs)[0] ?? []
+  expect(made.slice(0, -1)).toEqual(['rex', 'api', 'call', '-s', 'block:me', 'session.new_layer'])
+  const asked = JSON.parse(String(made.at(-1)))
+  const { command, ...options } = asked.layout.block.options
+  expect({ ...asked, layout: { block: { ...asked.layout.block, options } } }).toEqual({
+    window_id: 'window:w',
+    bounds: [0.58, 0.05, 0.4, 0.9],
+    focus: false,
+    layout: {
+      block: {
+        flavor: 'com.superlogical.terminal.shell',
+        label: 'agent:one',
+        options: { shell: 'none', env: { PATH: '/usr/bin:/bin', SUBAGENT_PANES_PASTE: '/bin/paste' } },
+      },
+    },
+  })
+  expect(command.slice(-5)).toEqual(['sh', ROOT + '/bin/pane.pl', LOG, INBOX, ''])
+  // the layer's pane is 80 columns: too narrow to halve sideways
+  expect(splits(runs)).toEqual(['block:n1 --split=below'])
+})
+
+test('layout float: a viewer with no variables set is given no env', FLOAT, async ($, on) => {
+  const { runs } = world(on, { ...HOME, REX_BLOCK: 'block:me' })
+
+  await spawn($, 'one')
+
+  expect(JSON.parse(String(layers(runs)[0]?.at(-1))).layout.block.options.env).toBe(undefined)
+})
+
+test('layout float: a window too small for the layer is full', FLOAT, async ($, on) => {
+  const { runs, logs } = world(on, REX, { columns: 46, rows: 50, cell_width_px: 8, cell_height_px: 16 })
+
+  await spawn($, 'one')
+
+  expect(layers(runs)).toEqual([])
+  expect(splits(runs)).toEqual([])
+  expect(logs.get(DIR + 'why.txt')).toContain('no room in the window')
+})
+
+test('layout float: the session pane is never split', FLOAT, async ($, on) => {
+  const clock = mock.clock(on)
+  // a layer of 45 by 18 cells, which has no room for a second pane
+  const { runs } = world(on, REX, { columns: 100, rows: 20, cell_width_px: 8, cell_height_px: 16 })
+
+  await spawn($, 'one')
+  await spawn($, 'two')
+  expect(splits(runs)).toEqual([])
+  await report($, 'a1', 'completed')
+  await clock.advance(0)
+  await settle()
+
+  expect(splits(runs).map(made => made.split(' ')[0])).toEqual(['block:n1'])
+  expect(layers(runs).length).toBe(1)
+  expect(closed(runs, 'rex block close block:n1')).toBe(1)
+})
+
+test('layout tab: each subagent gets a window that takes no focus', TAB, async ($, on) => {
+  const { runs } = world(on, REX, { columns: 40, rows: 8, cell_width_px: 8, cell_height_px: 16 })
+
+  await spawn($, 'one')
+  await spawn($, 'two')
+
+  expect(windows(runs).length).toBe(2)
+  expect(windows(runs)[0]?.slice(0, 13)).toEqual([
+    'rex', 'window', 'new', '-s', 'block:me', 'agent:one', '--focus=false', '--shell=none', '--env', 'PATH', '--json', '--', '/bin/sh',
+  ])
+  expect(windows(runs)[0]?.slice(-5)).toEqual(['sh', ROOT + '/bin/pane.pl', LOG, INBOX, ''])
+  // nothing to measure: a window of its own always has room
+  expect(runs.some(argv => argv[0] === 'rex' && (argv[1] === 'api' || argv[1] === 'block' || argv[1] === 'split'))).toBe(false)
+})
+
+test('layout tab: a finished tab is closed for the next', TAB, async ($, on) => {
+  const clock = mock.clock(on)
+  const { runs } = world(on, REX)
+
+  await spawn($, 'one')
+  await report($, 'a1', 'completed')
+  await clock.advance(0)
+  await spawn($, 'two')
+
+  const asked = runs.map(argv => argv.slice(0, 4).join(' '))
+  expect(windows(runs).length).toBe(2)
+  expect(closed(runs, 'rex block close block:n1')).toBe(1)
+  expect(asked.lastIndexOf('rex window new -s') < asked.indexOf('rex block close block:n1')).toBe(true)
+})
+
+for (const layout of ['float', 'tab']) {
+  test('tmux splits whatever the layout: ' + layout, { options: { layout } }, async ($, on) => {
+    const { runs } = world(on, { ...TMUX, REX_BLOCK: 'block:me' })
+
+    await spawn($, 'one')
+
+    expect(runs.some(argv => argv[1] === 'split-window')).toBe(true)
+    expect(runs.some(argv => argv[0] === 'rex')).toBe(false)
+  })
+}
+
+test('layout: an unknown value counts as split', { options: { layout: 'sideways' } }, async ($, on) => {
+  const { runs } = world(on, REX)
+
+  await spawn($, 'one')
+
+  expect(splits(runs)).toEqual(['block:me --split=right'])
+})
+
+test('the floating layer is 40% of the window, wider where 45 columns need it, and none where it cannot fit', () => {
+  expect(floatBounds(200, 50)).toEqual([0.58, 0.05, 0.4, 0.9])
+  expect(floatBounds(100, 50)).toEqual([0.53, 0.05, 0.45, 0.9])
+  expect(floatBounds(47, 50)).toEqual([0.0225, 0.05, 0.9575, 0.9])
+  expect(floatBounds(46, 50)).toBe('full')
+  expect(floatBounds(200, 12)).toEqual([0.58, 0.05, 0.4, 0.9])
+  expect(floatBounds(200, 11)).toBe('full')
 })

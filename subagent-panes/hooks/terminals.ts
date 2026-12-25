@@ -8,6 +8,10 @@ export type Sys = {
   note?: (line: string) => void
 }
 
+// Where a subagent's panes go in Rex: split off the session's pane, in a layer floating over
+// its window, or each in a tab of its own. The other terminals always split.
+export type PanesLayout = 'split' | 'float' | 'tab'
+
 // A terminal answers where the next pane goes (the slot of a finished pane, the share of
 // the session's pane for the first, else half the largest open pane), opens it, and
 // closes it. Every method swallows its failures: no place, no pane, or nothing.
@@ -44,6 +48,7 @@ const tmux = (sys: Sys, session: string): Terminal => ({
     }
   },
   split: async (place, _label, argv) => {
+    if (!('split' in place)) return undefined
     try {
       const made = await sys.run([
         'tmux', 'split-window', '-d', place.split === 'right' ? '-h' : '-v', '-t', place.anchor,
@@ -97,6 +102,7 @@ const iterm = (sys: Sys, session: string): Terminal => ({
     return { place: { anchor: last ?? guid(session), split: last ? 'right' : 'below' } }
   },
   split: async (place, label, argv) => {
+    if (!('split' in place)) return undefined
     const splitAt = async (anchor: string) => {
       const script = inSession(
         anchor,
@@ -149,7 +155,13 @@ const closedBlock = (line: string): string | undefined => {
 }
 
 // Each Rex command answers null when it fails or prints nothing; a failure is noted.
-const rex = (sys: Sys, session: string, viewerEnv: Record<string, string>): Terminal => {
+const rex = (sys: Sys, session: string, viewerEnv: Record<string, string>, layout: PanesLayout): Terminal => {
+  // The window that draws the session's pane, as last read: a floating layer is made in it.
+  let windowId: string | undefined
+  // The viewer is started without a shell, so with the Rex server's environment: --env NAME
+  // copies a variable of this process, such as the PATH where perl, git and the clipboard
+  // tools are found.
+  const envFlags = Object.keys(viewerEnv).flatMap(name => ['--env', name])
   const call = async (...argv: string[]): Promise<any> => {
     // An api call is told by its method, such as session.view.
     const what = 'rex ' + (argv[0] === 'api' ? argv.find(word => /^\w+\.\w+$/.test(word)) : argv.slice(0, 2).join(' '))
@@ -167,6 +179,8 @@ const rex = (sys: Sys, session: string, viewerEnv: Record<string, string>): Term
 
   return {
     place: async req => {
+      // A tab always has room, so there is nothing to measure.
+      if (layout === 'tab') return { place: { anchor: session, tab: true }, ...(req.slots[0] ? { reuse: req.slots[0] } : {}) }
       // Asked twice: a refusal or a hiccup must not cost the pane.
       const askSize = async () => (await call('block', 'call', '-b', session, 'size')) ?? (await call('block', 'call', '-b', session, 'size'))
       // Neither waits for the other: the opening has a time limit. The view takes the block for -s,
@@ -179,21 +193,30 @@ const rex = (sys: Sys, session: string, viewerEnv: Record<string, string>): Term
       if (!view) return undefined
 
       // No window draws the block: choosePlace finds no place in none, and the note says so.
-      const place = choosePlace(windowOf(view, session), size, session, req)
+      const drawn = windowOf(view, session)
+      windowId = drawn?.window_id
+      const place = choosePlace(drawn, size, session, req, layout === 'float')
       // No place: say how big the session pane was, and whether any Rex window draws it.
       if (!place || place === 'full') sys.note?.('session pane ' + size.columns + 'x' + size.rows + (size.owner === null ? ', not drawn by any Rex window' : ''))
 
       return place
     },
-    // The viewer is started without a shell, so with the Rex server's environment: --env NAME
-    // copies a variable of this process, such as the PATH where perl, git and the clipboard
-    // tools are found.
     split: async (place, label, argv) => {
-      const made = await call(
-        'split', '-b', place.anchor, '--split=' + place.split, ...(place.share ? ['--ratio', String(place.share)] : []),
-        '--label', label, '--focus=false', '--shell=none', ...Object.keys(viewerEnv).flatMap(name => ['--env', name]),
-        '--json', '--', ...argv,
-      )
+      let made: any
+      if ('layer' in place) {
+        // This call takes the variables by value, not by name.
+        const env = Object.keys(viewerEnv).length ? { env: viewerEnv } : {}
+        const block = { flavor: 'com.superlogical.terminal.shell', label, options: { shell: 'none', command: argv, ...env } }
+        const args = { window_id: windowId, bounds: place.layer, focus: false, layout: { block } }
+        made = await call('api', 'call', '-s', place.anchor, 'session.new_layer', JSON.stringify(args))
+      } else if ('tab' in place) {
+        made = await call('window', 'new', '-s', place.anchor, label, '--focus=false', '--shell=none', ...envFlags, '--json', '--', ...argv)
+      } else {
+        made = await call(
+          'split', '-b', place.anchor, '--split=' + place.split, ...(place.share ? ['--ratio', String(place.share)] : []),
+          '--label', label, '--focus=false', '--shell=none', ...envFlags, '--json', '--', ...argv,
+        )
+      }
 
       return (made?.block_ids ?? [])[0] || undefined
     },
@@ -215,10 +238,10 @@ export type TerminalEnv = {
 
 // The terminal the session runs in, innermost first: tmux, then iTerm2, then Rex.
 // Outside all three: nothing.
-export const detect = (env: TerminalEnv, sys: Sys): Terminal | undefined => {
+export const detect = (env: TerminalEnv, sys: Sys, layout: PanesLayout): Terminal | undefined => {
   if (env.TMUX_PANE) return tmux(sys, env.TMUX_PANE)
   if (env.ITERM_SESSION_ID && env.TERM_PROGRAM === 'iTerm.app') return iterm(sys, env.ITERM_SESSION_ID)
-  if (env.REX_BLOCK) return rex(sys, env.REX_BLOCK, env.viewerEnv ?? {})
+  if (env.REX_BLOCK) return rex(sys, env.REX_BLOCK, env.viewerEnv ?? {}, layout)
 
   return undefined
 }

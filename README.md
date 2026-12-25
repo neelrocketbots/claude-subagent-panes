@@ -24,10 +24,21 @@ In Rex the pane's viewer is started without a shell, so your shell's startup fil
 
 ## Layout
 
+The `layout` option says where panes go in Rex. tmux and iTerm2 always split, whatever it says.
+
+- `split` (default): the session's pane is split, as below.
+- `float`: the first pane is a floating layer over the right of the window, 40% of its width (more where 45 columns need it) and 90% of its height; later panes split inside the layer. The session's pane is never split. A window too small for the layer counts as full.
+- `tab`: each subagent gets a tab of its own, and Rex shows its status there. There is always room for one.
+
+With `split`:
+
 - The first pane takes 40% of the session's pane: to the right if that pane is wide, else below. iTerm2 cannot size panes.
 - Later panes split the largest agent pane in half, along its longer side.
+
+In every layout:
+
 - A new pane takes the place of a finished one when there is one. A failed pane is never reused.
-- No pane is smaller than 45 columns by 10 rows. When the window is full, a new pane waits for one to finish.
+- No pane is smaller than 45 columns by 10 rows (a tab has the whole window). When the window is full, a new pane waits for one to finish.
 - Focus never moves, and a subagent never waits for its pane.
 
 ## What a pane shows
@@ -81,6 +92,7 @@ A forked skill's subagent (such as the reviewer `/code-review` starts) gets its 
 | --- | --- |
 | `panes` | `on` (default), `off` |
 | `detail` | `summary` (default), `full` |
+| `layout` | `split` (default), `float`, `tab`: see [Layout](#layout) |
 
 `SUBAGENT_PANES=off` in the environment also turns the mod off. Changing an option reloads the mod; panes already open are left for you to close.
 

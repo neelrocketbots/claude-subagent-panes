@@ -126,6 +126,9 @@ export const world = (
       },
     }
   }
+  // floating layers over the session's window, and the windows made for agents
+  const floats: any[] = []
+  const tabs: any[] = []
   const tellClosed = (block: string) => {
     for (const child of seen.children) if (child.open && child.argv[1] === 'events') child.say(closedLine(block) + '\n')
   }
@@ -247,10 +250,24 @@ export const world = (
       out = { ...size, columns: size.columns * w, rows: size.rows * h }
       if (seen.sizeGate) return seen.sizeGate.then(() => ok(JSON.stringify(out)))
     }
+    if (argv[1] === 'api' && argv.includes('session.new_layer')) {
+      const { bounds } = JSON.parse(String(argv.at(-1)))
+      const fresh = 'block:n' + ++made
+      floats.push({ rect: bounds, block_id: fresh })
+
+      return ok(JSON.stringify({ layer_id: 'layer:' + fresh, block_ids: [fresh] }))
+    }
+    if (argv[1] === 'window' && argv[2] === 'new') {
+      const fresh = 'block:n' + ++made
+      tabs.push({ window_id: 'window:' + fresh, layers: [{ kind: 'tiled', layout: { rect: [0, 0, 1, 1], block_id: fresh } }] })
+
+      return ok(JSON.stringify({ window_id: 'window:' + fresh, block_ids: [fresh] }))
+    }
     if (argv[1] === 'api') {
       // the session has a second window, which does not draw the session's pane
       const other = { window_id: 'window:other', layers: [{ layout: { rect: [0, 0, 1, 1], block_id: 'block:other' } }] }
-      out = { windows: mode.undrawn ? [other] : [other, { window_id: 'window:w', layers: [{ kind: 'tiled', layout }] }] }
+      const layers = [{ kind: 'tiled', layout }, ...floats.map(float => ({ kind: 'floating', layout: float }))]
+      out = { windows: mode.undrawn ? [other] : [other, { window_id: 'window:w', layers }, ...tabs] }
       if (seen.layoutGate) return seen.layoutGate.then(() => ok(JSON.stringify(out)))
     }
     // Rex tells of a pane the mod closes as it does of one the person closes
@@ -262,7 +279,9 @@ export const world = (
     if (argv[1] === 'split') {
       const fresh = 'block:n' + ++made
       // halves whatever --ratio says: the tests that read places are about which pane is split
-      layout = split(layout, String(argv[3]), String(argv[4]).replace('--split=', ''), fresh)
+      const dir = String(argv[4]).replace('--split=', '')
+      layout = split(layout, String(argv[3]), dir, fresh)
+      floats.forEach((float, i) => (floats[i] = split(float, String(argv[3]), dir, fresh)))
       out = { block_ids: [fresh] }
     }
 
