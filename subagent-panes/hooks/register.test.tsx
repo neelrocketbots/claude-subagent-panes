@@ -1,9 +1,9 @@
-import { expect, mock, test } from 'claude-code/testing'
+import { expect, test } from 'claude-code/testing'
 
 import { floatBounds } from './layout'
 import { endWait, SWEEP, whereText } from './register'
 import { detect } from './terminals'
-import { agentFiles, closed, closedLine, DIR, HOME, INBOX, inboxOf, ITERM, LOG, report, REX, ROOT, settle, spawn, spawnOnly, splits, TMUX, world } from './world'
+import { agentFiles, closed, closedLine, DIR, HOME, INBOX, inboxOf, ITERM, LOG, mock, report, REX, ROOT, settle, spawn, spawnOnly, splits, TMUX, world } from './world'
 
 test('in Rex, a subagent gets a pane beside the session and its calls are logged there', { options: { detail: 'full' } }, async ($, on) => {
   const clock = mock.clock(on)
@@ -3238,7 +3238,7 @@ const panes = async ($: any, args = '') => {
   return ran.text as string
 }
 const listed = (seen: ReturnType<typeof world>, ...agents: Array<Record<string, unknown>>) => {
-  seen.agents = agents.map((one, i) => ({ id: 'a' + (i + 1), status: 'running', description: 'one', type: 'general-purpose', startTime: i, ...one }))
+  seen.agents = agents.map((one, i) => ({ id: 'a' + (i + 1), status: 'running', description: 'one', type: 'general-purpose', startTime: i + 1, ...one }))
 }
 
 test('the command is registered at the session start', async ($, on) => {
@@ -3936,6 +3936,129 @@ test('a pane that waited for room counts from the spawn', async ($, on) => {
   expect(since >= from && since <= to).toBe(true)
   // one that opened at once is left to count for itself
   expect(seen.since.has(LOG)).toBe(false)
+})
+
+// Moves the clock past the time the engine lists an ended subagent for.
+const outlast = async (clock: { advance: (ms: number) => Promise<void> }) => {
+  for (let i = 0; i < 2; i++) {
+    await clock.advance(20000)
+    await settle()
+  }
+}
+const USAGE = '\n\n/panes open <number or name> reopens one; /panes on or off.'
+
+for (const which of ['1', 'one']) {
+  test('/panes lists a subagent the engine has dropped, and opens it by ' + which, async ($, on) => {
+    const clock = mock.clock(on)
+    const seen = world(on, REX)
+    seen.messages = [{ uuid: 'u1', role: 'assistant', text: 'Sixteen lines.' }]
+    for (const name of ['one', 'two', 'three']) await spawn($, name)
+    await report($, 'a1', 'completed')
+    await report($, 'a3', 'failed')
+    await outlast(clock)
+
+    const list = 'Subagent panes are on.\n1. one (completed, no pane)\n2. two (running, pane open)\n3. three (failed, pane open)' + USAGE
+    expect(await panes($)).toBe(list)
+    expect(seen.agents.map(agent => agent.id)).toEqual(['a2'])
+    expect(await panes($, 'open ' + which)).toBe('Opening a pane for one.')
+    await settle()
+    expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n\n⏺ Sixteen lines.\n\n✓ completed\n')
+    expect(seen.since.get(LOG)).toBe('?')
+    await clock.advance(60000)
+    expect(await panes($)).toBe(list.replace('completed, no pane', 'completed, pane open'))
+  })
+}
+
+test('/panes remembers a subagent spawned while panes are off, and a forked skill from its end', { options: { panes: 'off' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+  seen.agents = [...seen.agents, { ...FORK, startTime: 1 }]
+  await report($, 'a1', 'stopped')
+  await report($, 'f1', 'completed')
+  await settle()
+  await outlast(clock)
+
+  expect(await panes($)).toBe('Subagent panes are off.\n1. /code-review (completed, no pane)\n2. one (stopped, no pane)' + USAGE)
+  expect(seen.agents).toEqual([])
+  expect(await panes($, 'open 2')).toBe('Opening a pane for one.')
+  await settle()
+  expect(seen.logs.get(LOG)).toContain('✓ stopped')
+})
+
+for (const isHeld of [true, false]) {
+  test('a subagent last known as running that the engine has dropped is shown as ended, its log ' + (isHeld ? 'followed' : 'not followed'), { options: { panes: isHeld ? 'on' : 'off' } }, async ($, on) => {
+    mock.clock(on)
+    const seen = world(on, REX)
+    await spawn($, 'one')
+    seen.agents = []
+
+    expect(await panes($)).toContain('1. one (ended, ' + (isHeld ? 'pane open)' : 'no pane)'))
+    seen.vanish('block:n1')
+    expect(await panes($, 'open 1')).toBe('Opening a pane for one.')
+    await settle()
+    expect(seen.logs.get(LOG)).toContain('✓ ended')
+    expect(seen.since.get(LOG)).toBe('?')
+  })
+}
+
+const remembered = (over: Record<string, unknown> = {}) => ({ id: 'a1', title: 'one', name: '', type: '', model: 'haiku', startTime: 1, teammate: false, own: false, status: 'completed', ...over })
+const recalled = (seen: ReturnType<typeof world>, ...known: unknown[]) => {
+  seen.roster = { value: { shape: 'roster-1', value: known }, version: 4 }
+}
+
+test('what /panes remembers outlives a reload, and is empty after a /clear', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  recalled(seen, remembered(), remembered({ id: 'm@t', title: 'mate', startTime: 2, teammate: true, own: true }))
+  await start($)
+  seen.spawned = { agentId: 'a3' }
+  await spawn($, 'three')
+
+  expect(await panes($)).toBe('Subagent panes are on.\n1. one (completed, no pane)\n2. mate (completed, its own terminal pane)\n3. three (running, pane open)' + USAGE)
+  expect(seen.roster.value.value.map((one: any) => one.id)).toEqual(['a1', 'm@t', 'a3'])
+  expect(await panes($, 'open 1')).toBe('Opening a pane for one.')
+  await $.session.end({ reason: 'clear' } as never)
+  expect(seen.roster.value).toBe(null)
+  seen.agents = []
+  expect(await panes($)).toContain('No subagents yet.')
+})
+
+test('two copies of the mod that write what /panes remembers keep each other\'s', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+  recalled(seen, remembered({ id: 'a9', title: 'nine' }))
+  await spawn($, 'two')
+
+  expect(seen.roster.value.value.map((one: any) => one.id)).toEqual(['a9', 'a1', 'a2'])
+})
+
+for (const over of [{ kept: true, asked: true, status: 'completed', told: true }, { status: 'failed', told: true }]) {
+  test('after a reload a pane that was to stay does, its subagent dropped by the engine: ' + over.status, async ($, on) => {
+    const clock = mock.clock(on)
+    const seen = world(on, REX)
+    reloaded(seen, kept(over))
+    seen.agents = []
+    await start($)
+    await outlast(clock)
+
+    expect(closed(seen.runs, 'rex block close block:n1')).toBe(0)
+    expect(seen.logs.has(LOG)).toBe(true)
+  })
+}
+
+test('after a reload a failed subagent\'s pane stays where only its status was kept', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  reloaded(seen, kept())
+  recalled(seen, remembered({ status: 'failed' }))
+  seen.agents = []
+  await start($)
+  await outlast(clock)
+
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(0)
+  expect(seen.logs.get(LOG)).toContain('✗ failed')
 })
 
 test('a call that comes while the session ends, or after, is not followed; a spawn after it is', async ($, on) => {

@@ -24,7 +24,7 @@ our $state = 'live';   # live | done | gone
 our ($task, $who) = (undef, '');
 my ($reported, $as) = ('', '');
 # The mod's finishing lines, and the state each one reports.
-my %ends = ("\xe2\x9c\x93 completed" => 'done', "\xe2\x9c\x97 failed" => 'error', "\xe2\x9c\x93 stopped" => 'idle', "\xe2\x9c\x93 idle" => 'idle');
+my %ends = ("\xe2\x9c\x93 completed" => 'done', "\xe2\x9c\x97 failed" => 'error', "\xe2\x9c\x93 stopped" => 'idle', "\xe2\x9c\x93 idle" => 'idle', "\xe2\x9c\x93 ended" => 'idle');
 
 # The scrolling area: rows used, lines shown, and whether the last one was a tool result.
 my $used = 0;

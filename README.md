@@ -110,9 +110,11 @@ A teammate that already has a terminal pane of its own gets no second one.
 
 | Command | What it does |
 | --- | --- |
-| `/panes` | Lists the session's subagents in start order, numbered, each with its status and whether it has a pane |
+| `/panes` | Lists the session's subagents (the last 100) in start order, numbered, each with its status and whether it has a pane |
 | `/panes open <number or name>` | Opens a pane for one that has none, by its number in the list, else its name or title, else the start of either |
 | `/panes on`, `/panes off` | Overrides the `panes` option for the rest of the session, over reloads too |
+
+A finished subagent stays in the list until the session ends. One shown as `ended` is gone, but how it ended is not known.
 
 With panes off no new pane opens, and the open ones stay and close as they would. `/panes open` still opens the one it names. It also draws a pane of Claude Code's that is waiting for a wider terminal. `SUBAGENT_PANES=off` wins over all of it.
 

@@ -145,7 +145,7 @@ subtest 'report text is short, and free of control characters' => sub {
 };
 
 subtest 'the lines that change the status' => sub {
-  my %ends = ("\xe2\x9c\x93 completed" => 'done', "\xe2\x9c\x97 failed" => 'error', "\xe2\x9c\x93 stopped" => 'idle', "\xe2\x9c\x93 idle" => 'idle');
+  my %ends = ("\xe2\x9c\x93 completed" => 'done', "\xe2\x9c\x97 failed" => 'error', "\xe2\x9c\x93 stopped" => 'idle', "\xe2\x9c\x93 idle" => 'idle', "\xe2\x9c\x93 ended" => 'idle');
   for my $end (sort keys %ends) {
     written();
     ($task, $who) = (undef, '');

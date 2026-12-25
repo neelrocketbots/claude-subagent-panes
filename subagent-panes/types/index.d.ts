@@ -1,7 +1,8 @@
 // The mod's contract: what it keeps in $.state, so its panes outlive a reload of its code.
 
 // A teammate between turns is idle: shown finished, closed like a completed pane, and given a fresh one when a message wakes it.
-export type Status = 'completed' | 'failed' | 'stopped' | 'idle'
+// Ended: the engine dropped it, and how it ended was not heard.
+export type Status = 'completed' | 'failed' | 'stopped' | 'idle' | 'ended'
 
 // What an agent is followed from.
 export type Spawned = { agentId: string; title: string; model: string; prompt: string; name: string; spawnedAt: number; teammate?: boolean; after?: string; startedAt?: number }
@@ -63,6 +64,22 @@ export type StoredPane = {
 // is above those before it.
 export type Kept = { copy: number; panes: StoredPane[] }
 
+// A subagent of the session as the mod remembers it, followed or not: the engine forgets one soon
+// after its end. Its status is as the engine last said, or as its report did.
+export type Known = {
+  id: string
+  title: string
+  name: string
+  type: string
+  model: string
+  // Milliseconds since the epoch.
+  startTime: number
+  teammate: boolean
+  // A teammate in a terminal pane of its own.
+  own: boolean
+  status: 'pending' | 'running' | 'waiting' | 'idle' | 'completed' | 'failed' | 'killed' | 'ended'
+}
+
 // What a pane Claude Code draws itself shows of an agent's log. A row with an id is replaced by the
 // next line that has it.
 export type LogRow = { text: string; id?: string }
@@ -72,7 +89,7 @@ declare module 'claude-code' {
   interface PluginState {
     // isOn: what /panes on or off said over the panes option, absent until the command sets it and
     // null once the session it was said in has ended. logs: one for each pane Claude Code draws, by
-    // the pane's id, null once it has closed.
-    'subagent-panes': { panes: Shaped<Kept>; isOn: boolean | null; logs: StateFamily<Shaped<LogView | null>> }
+    // the pane's id, null once it has closed. roster: the session's subagents, null once it has ended.
+    'subagent-panes': { panes: Shaped<Kept>; isOn: boolean | null; roster: Shaped<Known[]> | null; logs: StateFamily<Shaped<LogView | null>> }
   }
 }

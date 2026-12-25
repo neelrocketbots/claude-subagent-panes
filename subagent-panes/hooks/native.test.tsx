@@ -1,8 +1,8 @@
-import { expect, mock, test } from 'claude-code/testing'
+import { expect, test } from 'claude-code/testing'
 
 import type { LogView } from '../types'
 import { applyLog, closedByPerson, EMPTY, nativeId } from './native'
-import { agentFiles, HOME, INBOX, LOG, report, settle, spawn, TMUX, world } from './world'
+import { agentFiles, HOME, INBOX, LOG, mock, report, settle, spawn, TMUX, world } from './world'
 
 const texts = (view: LogView) => view.rows.map(row => row.text)
 const PANE = 'agent-a1'

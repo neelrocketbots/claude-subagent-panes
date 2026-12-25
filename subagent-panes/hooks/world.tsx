@@ -1,3 +1,24 @@
+import { mock as engine } from 'claude-code/testing'
+
+// How far the test's clock has been moved: the engine drops an ended agent by it.
+let time = 0
+export const mock = {
+  ...engine,
+  clock: (on: any) => {
+    const clock = engine.clock(on)
+    time = 0
+
+    return {
+      ...clock,
+      advance: (ms: number) => {
+        time += ms
+
+        return clock.advance(ms)
+      },
+    }
+  },
+}
+
 // A child held open by $.process.open: what the test has it print, and how it ends.
 type Child = { argv: string[]; open: boolean; say: (text: string, stream?: 'stdout' | 'stderr') => void; exit: () => void; fail: () => void }
 
@@ -89,13 +110,16 @@ export const world = (
     git: '' as string,
     // what each spawn's answer carries beside its model and id
     spawned: {} as Record<string, unknown>,
-    // the session's agents as $.agent.list() answers them
+    // the session's agents as $.agent.list() answers them: a spawn adds one, its end marks it, and
+    // the engine drops it 30 s later
     agents: [] as Array<Record<string, unknown>>,
     // while set, it cannot say
     noList: false,
     // the slash commands registered, and what $.state holds of /panes on and off
     commands: [] as Array<Record<string, unknown>>,
     isOn: undefined as undefined | boolean | null,
+    // and of the subagents it remembers
+    roster: { value: undefined as any, version: 0 },
     // what $.state holds under the mod's key, as a reload finds it, and what its reads and writes do
     state: { value: undefined as any, version: 0 },
     stateMode: 'ok' as 'ok' | 'throw' | 'hang',
@@ -220,6 +244,7 @@ export const world = (
     if (seen.stateGate) await seen.stateGate
 
     if (e.key === 'isOn') return { value: { value: seen.isOn, version: 0 } }
+    if (e.key === 'roster') return { value: { ...seen.roster } }
     if (e.key === 'logs') return { value: { ...(seen.views.get(e.id) ?? { value: undefined, version: 0 }) } }
     const value = { ...seen.state }
     seen.afterRead?.()
@@ -240,6 +265,12 @@ export const world = (
       seen.views.set(e.id, { value: JSON.parse(JSON.stringify(e.value)), version: at + 1 })
 
       return { value: { isSet: true, version: at + 1 } }
+    }
+    if (e.key === 'roster') {
+      if (e.ifVersion !== undefined && e.ifVersion !== seen.roster.version) return { value: { isSet: false, version: seen.roster.version } }
+      seen.roster = { value: JSON.parse(JSON.stringify(e.value)), version: seen.roster.version + 1 }
+
+      return { value: { isSet: true, version: seen.roster.version } }
     }
     if (seen.setGate) await seen.setGate
     if (e.ifVersion !== undefined && e.ifVersion !== seen.state.version) return { value: { isSet: false, version: seen.state.version } }
@@ -448,16 +479,49 @@ export const world = (
     return ok(JSON.stringify(out))
   })
   let agents = 0
-  on('agent.spawn', () => ({ model: 'claude-haiku-5-5', agentId: 'a' + ++agents, ...seen.spawned }))
+  const setStatus = (id: string, status: string) => {
+    seen.agents = seen.agents.map(one => (one.id === id ? { ...one, status } : one))
+  }
+  // when each was first found ended
+  const endedAt = new Map<unknown, number>()
+  const hasEnded = (one: Record<string, unknown>) => ['completed', 'failed', 'killed'].includes(String(one.status))
+  const drop = () => {
+    for (const one of seen.agents) if (hasEnded(one) && !endedAt.has(one.id)) endedAt.set(one.id, time)
+    seen.agents = seen.agents.filter(one => !hasEnded(one) || time - (endedAt.get(one.id) ?? time) < 30000)
+  }
+  on('agent.spawn', (_: unknown, e: any) => {
+    const started: Record<string, unknown> = { model: 'claude-haiku-5-5', agentId: 'a' + ++agents, ...seen.spawned }
+    const teammateId = started.teammateId ?? (e.isTeammate ? started.agentId + '@team' : undefined)
+    seen.agents = [...seen.agents, {
+      id: started.agentId, status: 'running', description: e.description, type: e.subagentType, model: started.model, startTime: Date.now(),
+      ...(e.name ? { name: e.name } : {}), ...(teammateId ? { teammateId } : {}),
+    }]
+
+    return started
+  })
   on('tool.call', async (_: unknown, e: any) => (await seen.answer?.(e)) ?? { result: {} })
-  on('agent.report', (_: unknown, e: any) => ({ text: e.text }))
-  on('turn.start', (_: unknown, e: any) => ({ turnId: e.turnId }))
+  on('agent.report', (_: unknown, e: any) => {
+    setStatus(e.agentId, e.status === 'stopped' ? 'killed' : e.status)
+    drop()
+
+    return { text: e.text }
+  })
+  on('turn.start', (_: unknown, e: any) => {
+    if (e.agentId) setStatus(e.agentId, 'running')
+
+    return { turnId: e.turnId }
+  })
   on('agent.list', () => {
     if (seen.noList) throw new Error('no list')
+    drop()
 
     return { value: seen.agents }
   })
-  on('turn.complete', (_: unknown, e: any) => ({ text: e.answer }))
+  on('turn.complete', (_: unknown, e: any) => {
+    if (seen.agents.some(one => one.id === e.agentId && one.teammateId)) setStatus(e.agentId, 'idle')
+
+    return { text: e.answer }
+  })
 
   return seen
 }
