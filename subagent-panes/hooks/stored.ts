@@ -11,12 +11,12 @@ export const unwrap = (found?: { shape: string; value: Kept }) => (found?.shape 
 // The plain data of a followed agent: a copy, with no field that is undefined.
 export const toStored = (pane: Pane): StoredPane => {
   const {
-    id, title, pane: shown, spawnedAt, status, gaveUp, told, log, inbox, handled, root, home, after, lastText, doneAt,
+    id, title, pane: shown, spawnedAt, status, gaveUp, told, asked, kept, log, inbox, handled, root, home, after, lastText, doneAt,
     groups, tokens, out, name, spawn, queued, typed, images, where,
   } = pane
 
   return JSON.parse(JSON.stringify({
-    id, title, pane: shown, spawnedAt, status, gaveUp, told, log, inbox, handled, root, home, after, lastText, doneAt,
+    id, title, pane: shown, spawnedAt, status, gaveUp, told, asked, kept, log, inbox, handled, root, home, after, lastText, doneAt,
     // The prompt is in the log already, and may be long.
     groups, tokens, out, name, spawn: { ...spawn, prompt: '' }, queued, typed, images, where,
   }))

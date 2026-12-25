@@ -34,7 +34,7 @@ export const startChild = (argv: string[]) => {
   }
 }
 
-type Mode = { noOpen?: boolean; undrawn?: boolean; hangOn?: string; noRoot?: boolean; cwd?: string; broken?: boolean; gone?: boolean; throws?: boolean | 'append'; hang?: boolean; sent?: unknown; tmuxPanes?: string }
+type Mode = { noOpen?: boolean; undrawn?: boolean; hangOn?: string; noRoot?: boolean; cwd?: string; broken?: boolean; gone?: boolean; throws?: boolean | 'append'; hang?: boolean; sent?: unknown; tmuxPanes?: string; noCommands?: boolean }
 
 // A world beneath the mod: the environment, a Rex that keeps the window's layout, a tmux and
 // an iTerm2 that answer what the mod runs, the log files, the inboxes people typed into, and
@@ -87,6 +87,9 @@ export const world = (
     agents: [] as Array<Record<string, unknown>>,
     // while set, it cannot say
     noList: false,
+    // the slash commands registered, and what $.state holds of /panes on and off
+    commands: [] as Array<Record<string, unknown>>,
+    isOn: undefined as undefined | boolean,
     // what $.state holds under the mod's key, as a reload finds it, and what its reads and writes do
     state: { value: undefined as any, version: 0 },
     stateMode: 'ok' as 'ok' | 'throw' | 'hang',
@@ -172,11 +175,18 @@ export const world = (
   })
   on('session.end', () => ({ sessionId: 's1' }))
   on('session.start', (_: unknown, e: any) => ({ cwd: e.cwd }))
-  on('state.get', async () => {
+  on('command.register', (_: unknown, e: any) => {
+    if (mode.noCommands) throw new Error('refused')
+    seen.commands.push({ ...e })
+
+    return { value: { command: e.name } }
+  })
+  on('state.get', async (_: unknown, e: any) => {
     if (seen.stateMode === 'throw') throw new Error('no state')
     if (seen.stateMode === 'hang') return new Promise(() => undefined)
     if (seen.stateGate) await seen.stateGate
 
+    if (e.key === 'isOn') return { value: { value: seen.isOn, version: 0 } }
     const value = { ...seen.state }
     seen.afterRead?.()
 
@@ -185,6 +195,11 @@ export const world = (
   on('state.set', async (_: unknown, e: any) => {
     if (seen.stateMode === 'throw') throw new Error('no state')
     if (seen.stateMode === 'hang') return new Promise(() => undefined)
+    if (e.key === 'isOn') {
+      seen.isOn = e.value
+
+      return { value: { isSet: true, version: 1 } }
+    }
     if (seen.setGate) await seen.setGate
     if (e.ifVersion !== undefined && e.ifVersion !== seen.state.version) return { value: { isSet: false, version: seen.state.version } }
     seen.state = { value: JSON.parse(JSON.stringify(e.value)), version: seen.state.version + 1 }

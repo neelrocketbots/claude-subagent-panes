@@ -3225,3 +3225,246 @@ test('an idle ending written after the report came does not count as the report 
   expect(told.length).toBeGreaterThan(0)
   expect(told.every(Boolean)).toBe(true)
 })
+
+const panes = async ($: any, args = '') => {
+  const ran = await $.command.run({ command: 'panes', args })
+  await settle()
+
+  return ran.text as string
+}
+const listed = (seen: ReturnType<typeof world>, ...agents: Array<Record<string, unknown>>) => {
+  seen.agents = agents.map((one, i) => ({ id: 'a' + (i + 1), status: 'running', description: 'one', type: 'general-purpose', startTime: i, ...one }))
+}
+
+test('the command is registered at the session start', async ($, on) => {
+  const seen = world(on, REX)
+  await start($)
+
+  expect(seen.commands).toEqual([
+    { name: 'panes', description: 'List subagents, reopen a pane, or turn panes on or off', argumentHint: '[open <number or name> | on | off]', immediate: true },
+  ])
+})
+
+test('a refused registration leaves the session start intact', async ($, on) => {
+  const seen = world(on, REX, undefined, { noCommands: true })
+  reloaded(seen, kept())
+
+  expect(await $.session.start({ cwd: '/work/proj', surface: 'terminal', isInteractive: true } as never)).toEqual({ cwd: '/work/proj' })
+  await settle()
+  await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' })
+  await settle()
+  expect(seen.logs.get(LOG)).toContain('Ran 1 shell command')
+})
+
+test('/panes lists the subagents in start order, with each one\'s pane', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+  seen.agents = [
+    { id: 'a9', status: 'killed', description: 'late', startTime: 9 },
+    { id: 'a1', status: 'running', description: 'one', startTime: 1 },
+    { id: 'm@t', teammateId: 'm@t', status: 'idle', description: 'mate', startTime: 5 },
+  ]
+
+  expect(await panes($)).toBe(
+    'Subagent panes are on.\n1. one (running, pane open)\n2. mate (idle, its own terminal pane)\n3. late (stopped, no pane)\n/panes open <number or name> reopens one; /panes on or off.',
+  )
+  expect(await panes($, 'open 1')).toBe('Its pane is already open.')
+  expect(await panes($, 'open mate')).toBe('It has a terminal pane of its own.')
+  expect(await panes($, 'open x')).toBe('No subagent matches "x".')
+  seen.agents.push({ id: 'a10', status: 'completed', description: 'later', startTime: 10 })
+  expect(await panes($, 'open la')).toBe('"la" matches several subagents: use the number.')
+  expect(splits(seen.runs).length).toBe(1)
+})
+
+test('/panes off opens nothing for the next spawn, and /panes on does again', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+
+  expect(await panes($, 'off')).toBe('Subagent panes are off for this session.')
+  await spawn($, 'one')
+  expect(splits(seen.runs)).toEqual([])
+  expect(agentFiles(seen.logs)).toEqual([])
+  expect(seen.isOn).toBe(false)
+  expect(await panes($, 'on')).toBe('Subagent panes are on for this session.')
+  await spawn($, 'two')
+  expect(splits(seen.runs).length).toBe(1)
+})
+
+test('/panes off leaves an open pane to be logged in and to close', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+  await panes($, 'off')
+  await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' })
+  await clock.advance(0)
+  await settle()
+  expect(seen.logs.get(LOG)).toContain('Ran 1 shell command')
+  await report($, 'a1', 'completed')
+  await settle()
+  await clock.advance(20000)
+  await settle()
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(1)
+})
+
+test('/panes off opens nothing for an opening that was waiting for room', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX, FOUR)
+  for (const name of ['one', 'two', 'three', 'four', 'five']) await spawn($, name)
+  const made = splits(seen.runs).length
+  await panes($, 'off')
+  seen.closeByHand('block:n1')
+  await settle()
+
+  expect(splits(seen.runs).length).toBe(made)
+})
+
+test('/panes on overrides the panes option', { options: { panes: 'off' } }, async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+  expect(splits(seen.runs)).toEqual([])
+  await panes($, 'on')
+  await spawn($, 'two')
+
+  expect(splits(seen.runs).length).toBe(1)
+})
+
+test('SUBAGENT_PANES=off wins over /panes, and on says so', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, { ...REX, SUBAGENT_PANES: 'off' })
+  listed(seen, {})
+
+  expect(await panes($, 'on')).toBe('SUBAGENT_PANES=off in the environment keeps subagent panes off.')
+  expect(await panes($)).toContain('Subagent panes are off.')
+  expect(await panes($, 'open 1')).toBe('SUBAGENT_PANES=off in the environment keeps subagent panes off.')
+  await spawn($, 'one')
+  expect(seen.runs).toEqual([])
+})
+
+test('what /panes said holds over a reload', { options: { panes: 'off' } }, async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  seen.isOn = true
+  reloaded(seen, kept())
+  await start($)
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(0)
+  seen.spawned = { agentId: 'a2' }
+  await spawn($, 'two')
+
+  expect(splits(seen.runs).length).toBe(1)
+})
+
+test('after a reload /panes off keeps the open panes', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  seen.isOn = false
+  reloaded(seen, kept())
+  await start($)
+  seen.spawned = { agentId: 'a2' }
+  await spawn($, 'two')
+
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(0)
+  expect(splits(seen.runs)).toEqual([])
+})
+
+test('/panes open without a terminal says so', async ($, on) => {
+  const seen = world(on, HOME)
+  listed(seen, {})
+
+  expect(await panes($, 'open 1')).toBe('There is no terminal to open a pane in.')
+  expect(agentFiles(seen.logs)).toEqual([])
+})
+
+test('/panes open brings back a pane closed by hand, with its log', FULL, async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+  seen.closeByHand('block:n1')
+  await settle()
+  await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' })
+  await clock.advance(0)
+  await settle()
+  listed(seen, {})
+
+  expect(await panes($, 'open one')).toBe('Opening a pane for one.')
+  expect(splits(seen.runs).length).toBe(2)
+  expect(seen.logs.get(LOG)).toContain('⏺ Bash(ls)')
+  await report($, 'a1', 'completed')
+  await settle()
+  await clock.advance(20000)
+  await settle()
+  expect(closed(seen.runs, 'rex block close block:n2')).toBe(1)
+})
+
+test('/panes open on a finished subagent shows its transcript and stays', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  seen.messages = [{ uuid: 'u1', role: 'assistant', text: 'Sixteen lines.' }]
+  listed(seen, { status: 'killed', model: 'claude-haiku-5-5' })
+
+  expect(await panes($, 'open 1')).toBe('Opening a pane for one.')
+  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n\n⏺ Sixteen lines.\n\n✓ stopped\n')
+  expect(splits(seen.runs).length).toBe(1)
+  await clock.advance(60000)
+  await settle()
+  // nor is it a slot for the next one
+  await spawn($, 'two')
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(0)
+  expect(seen.state.value.value.panes[0]).toMatchObject({ kept: true, told: true, status: 'stopped' })
+  await $.session.end({ reason: 'exit' } as never)
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(1)
+  expect(agentFiles(seen.logs)).toEqual([])
+})
+
+test('a failed subagent\'s reopened pane closes at the session end', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  listed(seen, { status: 'failed' })
+  await panes($, 'open 1')
+  expect(seen.logs.get(LOG)).toContain('✗ failed')
+  await $.session.end({ reason: 'exit' } as never)
+
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(1)
+})
+
+test('/panes open works while panes are off, for the one it names, over a reload too', { options: { panes: 'off' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+  await spawn($, 'two')
+  listed(seen, {}, { description: 'two' })
+
+  await panes($, 'open two')
+  expect(splits(seen.runs).length).toBe(1)
+  await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a2' })
+  await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' })
+  await clock.advance(0)
+  await settle()
+  expect(seen.logs.get(DIR + 'a2.log')).toContain('Ran 1 shell command')
+  expect(seen.logs.has(LOG)).toBe(false)
+  expect(seen.state.value.value.panes).toMatchObject([{ id: 'a2', asked: true }])
+})
+
+test('after a reload a pane asked for stays though the option is off', { options: { panes: 'off' } }, async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  reloaded(seen, kept({ asked: true }))
+  await start($)
+
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(0)
+})
+
+test('/panes open on an idle teammate gives it a fresh pane when a message wakes it', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, REX)
+  listed(seen, { teammateId: 'mate@team', status: 'idle' })
+  await panes($, 'open 1')
+  expect(seen.logs.get(LOG)).toContain('✓ idle')
+  await $.turn.start({ agentId: 'a1', turnId: 't2', text: 'again' } as never)
+  await settle()
+
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(1)
+  expect(splits(seen.runs).length).toBe(2)
+  expect(seen.logs.get(LOG)).toContain('┃ again')
+})

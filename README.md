@@ -96,7 +96,21 @@ A teammate that already has a terminal pane of its own gets no second one.
 | `detail` | `summary` (default), `full` |
 | `layout` | `split` (default), `float`, `tab`: see [Layout](#layout) |
 
-`SUBAGENT_PANES=off` in the environment also turns the mod off. Changing an option reloads the mod. Panes already open stay with it over a reload: the subagent goes on being logged there, what you type still reaches it, and the pane closes as it would have. They close at once when the change turned the mod off.
+`SUBAGENT_PANES=off` in the environment also turns the mod off. Changing an option reloads the mod. Panes already open stay with it over a reload: the subagent goes on being logged there, what you type still reaches it, and the pane closes as it would have. They close at once when the change turned the mod off, unless `/panes` has said otherwise in this session.
+
+## The /panes command
+
+`/panes` runs at once, mid-turn too.
+
+| Command | What it does |
+| --- | --- |
+| `/panes` | Lists the session's subagents in start order, numbered, each with its status and whether it has a pane |
+| `/panes open <number or name>` | Opens a pane for one that has none, by its number in the list, else its name or title, else the start of either |
+| `/panes on`, `/panes off` | Overrides the `panes` option for the rest of the session, over reloads too |
+
+With panes off no new pane opens, and the open ones stay and close as they would. `/panes open` still opens the one it names. `SUBAGENT_PANES=off` wins over all of it.
+
+A reopened pane of a finished subagent shows its replies from its transcript and how it ended. It does not close by itself, and no new pane takes its place: close it yourself, or it closes with the session.
 
 ## Troubleshooting
 
